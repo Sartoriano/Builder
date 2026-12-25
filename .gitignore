@@ -1,0 +1,16 @@
+# Output of runs, and the private copies in which cards are built
+/runs/
+/worktrees/
+
+# Your own settings and secrets
+/config/*.local.json
+.env
+.env.*
+
+# Windows and editors
+Thumbs.db
+Desktop.ini
+.vs/
+.vscode/
+*.log
+*.tmp

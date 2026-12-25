@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "model": {
+    "preferred": "gpt-6-luna",
+    "reasoningEffort": "xhigh",
+    "escalated": "gpt-6.2-sol",
+    "cardModels": ["gpt-6.2-sol"],
+    "reviewer": "",
+    "reviewerEffort": "high"
+  },
+  "workflow": {
+    "pollIntervalSeconds": 30,
+    "maxIterations": 3,
+    "maxRepairs": 3,
+    "maxAttempts": 3,
+    "batchMinutes": 50,
+    "freeContinuations": 2,
+    "speedCheckMinutes": 10,
+    "cardsPerLaunch": 3,
+    "minutesNeededPerCard": 45,
+    "implementerTimeoutSeconds": 1500,
+    "gateTimeoutSeconds": 900
+  },
+  "storage": {
+    "logs": "runs",
+    "worktrees": "worktrees"
+  }
+}

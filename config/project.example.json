@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "repository": {
+    "owner": "YOUR_GITHUB_NAME",
+    "name": "YOUR_REPOSITORY",
+    "remote": "origin",
+    "baseBranch": "main",
+    "branchPrefix": "feature"
+  },
+  "githubProject": {
+    "owner": "YOUR_GITHUB_NAME",
+    "number": 1,
+    "statusField": "Agent queue",
+    "readyStatus": "Approved",
+    "workingStatus": "In progress",
+    "blockedStatus": "Blocked"
+  },
+  "taskPolicy": {
+    "requireAcceptanceChecklist": true
+  },
+  "context": {
+    "files": ["AGENTS.md"],
+    "maxFileBytes": 24000,
+    "maxDiffBytes": 120000
+  },
+  "implementerRules": [],
+  "protectedPaths": [".builder/config.json", "AGENTS.md"],
+  "gates": [
+    { "name": "whitespace", "command": "git", "arguments": ["diff", "--check"] },
+    { "name": "tests", "command": "YOUR_TEST_COMMAND", "arguments": [] }
+  ]
+}

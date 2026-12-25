@@ -1,0 +1,406 @@
+# Tests Builder from start to end with stand-ins for GitHub and Codex.
+# It needs only Git and PowerShell 7: no account, no network and no model.
+#   pwsh -File tests/Test-Builder.ps1                 all tests
+#   pwsh -File tests/Test-Builder.ps1 -Only hint      tests with "hint" in their name
+# The tests run in four processes at once. -Parts 1 runs them one after another.
+param([string] $Only = '', [switch] $Keep, [int] $Parts = 4, [int] $Part = 0)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+
+if ($Part -eq 0 -and $Parts -gt 1 -and -not $Only) {
+    $jobs = foreach ($number in 1..$Parts) {
+        $arguments = @('-NoProfile', '-File', "`"$PSCommandPath`"", '-Parts', $Parts, '-Part', $number) + $(if ($Keep) { '-Keep' })
+        $log = [System.IO.Path]::GetTempFileName()
+        $process = Start-Process pwsh -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $log
+        [void]$process.Handle
+        [pscustomobject]@{ Process = $process; Log = $log }
+    }
+    $passed = 0; $broken = 0
+    foreach ($job in $jobs) {
+        $job.Process.WaitForExit()
+        $text = @(Get-Content -LiteralPath $job.Log)
+        Remove-Item -LiteralPath $job.Log
+        $text | Where-Object { $_ -notmatch '^\d+ of \d+ tests passed\.$' } | Write-Host
+        $passed += @($text | Where-Object { $_ -match '^PASS ' }).Count
+        # A process that stops early fails as well, even when it printed no failure.
+        if ($job.Process.ExitCode -ne 0 -or -not ($text -match '^\d+ of \d+ tests passed\.$')) { $broken++ }
+    }
+    Write-Host "$passed tests passed. $broken of $Parts parts failed."
+    exit ([int]($broken -gt 0 -or $passed -eq 0))
+}
+# Everything the tests make is in this folder. It is removed at the end when all tests pass.
+$work = Join-Path ([System.IO.Path]::GetTempPath()) "builder-tests-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+$standIns = Join-Path $PSScriptRoot 'stand-ins'
+$failed = [System.Collections.Generic.List[string]]::new()
+$count = 0
+$seen = 0
+# The tests change these variables. They are put back at the end.
+$savedPath = $env:PATH
+$changed = 'BUILDER_TEST_STATE', 'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'
+$saved = @{}; foreach ($name in $changed) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+
+# Only these folders are searched, so the real gh, codex and claude can never run.
+$tools = @($standIns) + @(foreach ($tool in 'git', 'pwsh', 'powershell') { Split-Path -Parent (Get-Command $tool -CommandType Application | Select-Object -First 1).Source }) + "$env:SystemRoot\System32"
+# Git for Windows brings its own sh.
+$shell = (git --exec-path) -replace '/(ucrt64|mingw64|mingw32|clangarm64)/.*$', '/usr/bin/sh.exe'
+if (-not (Test-Path -LiteralPath $shell)) { throw "The shell of Git for Windows was not found: $shell" }
+$dotnet = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+
+# Fails the test with this message when the condition is not true.
+function Assert($Condition, [string] $Message) { if (-not $Condition) { throw $Message } }
+
+# A card for the stand-in board. By default it is approved and has one acceptance criterion.
+function New-Card {
+    param([int] $Number, [string] $Status = 'Approved', $Priority = $null, [string] $Body = '', [string[]] $Labels = @('agent-planned'), [string] $State = 'OPEN')
+    if (-not $Body) { $Body = "## Goal`n`nChange the value.`n`n## Acceptance criteria`n`n- [ ] The value is new." }
+    return [ordered]@{ number = $Number; title = "Card $Number"; body = $Body; state = $State; status = $Status; priority = $Priority; labels = $Labels }
+}
+
+# A small project with one check: value.txt must not contain "bad". Implementer and Reviewer
+# are lists of what the stand-in for Codex does, one entry per call. A reviewer without an
+# entry approves.
+function New-Scene {
+    param([object[]] $Cards, [object[]] $Implementer = @(), [object[]] $Reviewer = @(), [hashtable] $Config = @{}, [hashtable] $Files = @{}, [hashtable] $Workflow = @{}, [hashtable] $Model = @{})
+
+    $scene = Join-Path $work ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    # Builder allows one worker per project, so every test has a project of its own.
+    $shop = "shop-$(Split-Path -Leaf $scene)"
+    $builder = Join-Path $scene 'builder'; $project = Join-Path $scene 'project'
+    New-Item -ItemType Directory -Force -Path $builder, $project, "$scene\remotes\example" | Out-Null
+    foreach ($part in 'run.ps1', 'config', 'prompts', 'schemas') { Copy-Item -Recurse -LiteralPath (Join-Path $root $part) -Destination $builder }
+    Remove-Item -LiteralPath "$builder\config\settings.local.json" -ErrorAction SilentlyContinue
+    if ($Workflow.Count -or $Model.Count) { @{ workflow = $Workflow; model = $Model } | ConvertTo-Json | Set-Content "$builder\config\settings.local.json" }
+
+    $settings = [ordered]@{
+        version = 1
+        repository = @{ owner = 'example'; name = $shop; baseBranch = 'main'; branchPrefix = 'feature' }
+        githubProject = @{ owner = 'example'; number = 1; statusField = 'Status'; readyStatus = 'Approved'; workingStatus = 'In progress'; blockedStatus = 'Blocked' }
+        context = @{ files = @('AGENTS.md') }
+        protectedPaths = @('check.ps1')
+        gates = @(@{ name = 'check'; command = 'pwsh'; arguments = @('-NoProfile', '-File', 'check.ps1') })
+    }
+    foreach ($key in $Config.Keys) { $settings[$key] = $Config[$key] }
+    $all = @{
+        '.builder/config.json' = ($settings | ConvertTo-Json -Depth 10)
+        '.gitignore' = "obj/`nbin/`n.fast/`n"
+        'AGENTS.md' = "Rules of the shop.`n"
+        'value.txt' = "old`n"
+        'check.ps1' = "if ((Get-Content -Raw value.txt) -match 'bad') { 'VALUE_IS_BAD'; exit 1 }`n'fine'`n"
+    }
+    foreach ($key in $Files.Keys) { $all[$key] = $Files[$key] }
+    foreach ($key in $all.Keys) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent (Join-Path $project $key)) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $project $key), $all[$key])
+    }
+    $env:BUILDER_TEST_STATE = $scene
+    git init -q --bare -b main "$scene\remotes\example\$shop.git"
+    git init -q -b main $project
+    git -C $project add --all; git -C $project commit -qm 'Start'
+    git -C $project remote add origin "git@test.invalid:example/$shop.git"
+    $said = git -C $project push -q -u origin main 2>&1 | Out-String
+    Assert ($LASTEXITCODE -eq 0) "The test project could not be made. $said"
+    [ordered]@{ cards = $Cards; comments = @(); pulls = @(); history = @(); priorityError = '' } | ConvertTo-Json -Depth 10 | Set-Content "$scene\github.json"
+    [ordered]@{ implementer = $Implementer; reviewer = $Reviewer; calls = @() } | ConvertTo-Json -Depth 10 | Set-Content "$scene\codex.json"
+    return [pscustomobject]@{ Path = $scene; Builder = $builder; Project = $project; Remote = "$scene\remotes\example\$shop.git" }
+}
+
+# Runs the real run.ps1 on a test project and returns everything it printed.
+function Start-Builder {
+    param($Scene, [string[]] $Options = @('-Once', '-AutoMerge'))
+    $env:BUILDER_TEST_STATE = $Scene.Path
+    return (& pwsh -NoProfile -File (Join-Path $Scene.Builder 'run.ps1') -ProjectRoot $Scene.Project @Options 2>&1 | Out-String)
+}
+# The cards, comments and pull requests in the stand-in for GitHub.
+function Get-GitHub($Scene) { Get-Content -Raw "$($Scene.Path)\github.json" | ConvertFrom-Json }
+# Every call to the stand-in for Codex: its role, its model and the prompt it got.
+function Get-Calls($Scene) { @((Get-Content -Raw "$($Scene.Path)\codex.json" | ConvertFrom-Json).calls) }
+# Writes down what the next implementers and reviewers will do.
+function Set-Plan($Scene, [object[]] $Implementer = @(), [object[]] $Reviewer = @()) {
+    $plan = Get-Content -Raw "$($Scene.Path)\codex.json" | ConvertFrom-Json
+    $plan.implementer = $Implementer; $plan.reviewer = $Reviewer
+    $plan | ConvertTo-Json -Depth 20 | Set-Content "$($Scene.Path)\codex.json"
+}
+# Changes the stand-in board in the middle of a test, as a person would.
+function Edit-GitHub($Scene, [scriptblock] $Change) {
+    $github = Get-GitHub $Scene; & $Change $github
+    $github | ConvertTo-Json -Depth 20 | Set-Content "$($Scene.Path)\github.json"
+}
+# A file as it is on main in the stand-in repository.
+function Get-Value($Scene, [string] $File = 'value.txt') { return (git -C $Scene.Remote show "main:$File" | Out-String).Trim() }
+# Two things an implementer can do: write good work, or work that the check refuses.
+$good = @{ files = @{ 'value.txt' = "new`n" } }
+$bad = @{ files = @{ 'value.txt' = "bad`n" } }
+
+# Runs one test. With -Part, only every fourth test runs in this process.
+function Test([string] $Name, [scriptblock] $Body) {
+    if ($Only -and $Name -notlike "*$Only*") { return }
+    $script:seen++
+    if ($Part -gt 0 -and ($script:seen % $Parts) -ne ($Part % $Parts)) { return }
+    $script:count++
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    try { & $Body; Write-Host ('PASS  {0} ({1:N0} s)' -f $Name, $clock.Elapsed.TotalSeconds) }
+    catch { $script:failed.Add($Name); Write-Host "FAIL  $Name`n      $($_.Exception.Message)" }
+}
+
+try {
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    # Git gets a stand-in for ssh and settings of its own, so your real ones have no influence.
+    $env:PATH = (@($tools) + (Split-Path -Parent $shell).Replace('/', '\') | Select-Object -Unique) -join ';'
+    $env:GIT_SSH_COMMAND = "'$shell' '$((Join-Path $standIns 'ssh.sh').Replace('\', '/'))'"
+    $env:GIT_SSH_VARIANT = 'simple'
+    $env:GIT_CONFIG_NOSYSTEM = '1'
+    $env:GIT_CONFIG_GLOBAL = Join-Path $work 'gitconfig'
+    "[user]`n`tname = Test`n`temail = test@example.com`n[core]`n`tautocrlf = false`n" | Set-Content $env:GIT_CONFIG_GLOBAL
+
+    Test 'a good card is merged and Done' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good)
+        $log = Start-Builder $scene
+        $github = Get-GitHub $scene
+        Assert ($github.cards[0].status -eq 'Done') "The card is '$($github.cards[0].status)'.`n$log"
+        Assert ((Get-Value $scene) -eq 'new') 'The change is not on main.'
+        Assert (@(git -C $scene.Remote branch --list 'feature/*').Count -eq 0) 'The branch of the run is still on GitHub.'
+        Assert ($github.comments[0].body -match 'Builder run passed') 'The card has no comment.'
+        Assert (@(Get-Calls $scene)[0].prompt -match 'Rules of the shop') 'The implementer did not get the rules of the project.'
+        Assert ($log -notmatch 'VALUE_IS_BAD') 'The log is wrong.'
+    }
+    Test 'without AutoMerge the pull request waits for a person' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good)
+        [void](Start-Builder $scene -Options '-Once')
+        $github = Get-GitHub $scene
+        Assert ($github.pulls[0].state -eq 'OPEN') 'The pull request is not open.'
+        Assert ((Get-Value $scene) -eq 'old') 'Master was changed.'
+    }
+    Test 'errors of the checks go back to the implementer' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($bad, $good)
+        [void](Start-Builder $scene)
+        $calls = @(Get-Calls $scene)
+        Assert ($calls[1].role -eq 'implementer' -and $calls[1].prompt -match 'VALUE_IS_BAD') 'The second pass did not get the error text.'
+        Assert (@($calls | Where-Object role -EQ 'reviewer').Count -eq 1) 'A failing version was reviewed.'
+        Assert ((Get-Value $scene) -eq 'new') 'The change is not on main.'
+    }
+    Test 'findings of the reviewer go back to the implementer' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good, @{ files = @{ 'value.txt' = "newer`n" } }) -Reviewer @(@{ severity = 'medium'; title = 'Not new enough' })
+        [void](Start-Builder $scene)
+        Assert (@(Get-Calls $scene)[2].prompt -match 'Not new enough') 'The second round did not get the finding.'
+        Assert ((Get-Value $scene) -eq 'newer') 'The second version is not on main.'
+    }
+    Test 'a medium finding sends the card back, even when the reviewer approves' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good, @{ files = @{ 'value.txt' = "newer`n" } }) -Reviewer @(@{ severity = 'medium'; title = 'Not new enough'; approves = $true })
+        [void](Start-Builder $scene)
+        Assert ((Get-Value $scene) -eq 'newer') 'The work was merged in spite of the finding.'
+    }
+    Test 'a data folder keeps the runs and settings out of the Builder folder' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($bad, $good)
+        $data = Join-Path $scene.Path 'data'; New-Item -ItemType Directory -Path $data | Out-Null
+        @{ workflow = @{ maxRepairs = 0; maxIterations = 1; maxAttempts = 1 } } | ConvertTo-Json | Set-Content "$data\builder-settings.json"
+        [void](Start-Builder $scene -Options '-Once', '-AutoMerge', '-DataFolder', $data)
+        Assert (@(Get-ChildItem "$data\runs" -Directory).Count -gt 0 -and @(Get-ChildItem "$data\worktrees" -Directory).Count -gt 0) 'The data folder is empty.'
+        Assert (-not (Test-Path "$($scene.Builder)\runs") -and -not (Test-Path "$($scene.Builder)\worktrees")) 'Something was written to the Builder folder.'
+        Assert (@(Get-Calls $scene).Count -eq 1 -and (Get-GitHub $scene).cards[0].status -eq 'Blocked') 'The settings in the data folder were not used.'
+    }
+    Test 'a low finding does not stop a card' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good) -Reviewer @(@{ severity = 'low'; title = 'Style' })
+        [void](Start-Builder $scene)
+        Assert ((Get-GitHub $scene).cards[0].status -eq 'Done') 'The card is not Done.'
+    }
+    Test 'a Claude model reviews when the settings name one' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good, @{ files = @{ 'value.txt' = "newer`n" } }) -Reviewer @(@{ severity = 'high'; title = 'Not new enough' }) -Model @{ reviewer = 'claude-test' }
+        $log = Start-Builder $scene
+        $calls = Get-Calls $scene
+        Assert ((@($calls | ForEach-Object { "$($_.role):$($_.model)" }) -join ' ') -match '^implementer:gpt\S+ reviewer:claude-test implementer:gpt\S+ reviewer:claude-test$') "The calls are wrong.`n$log"
+        Assert ($calls[2].prompt -match 'Not new enough') 'The finding of Claude did not reach the implementer.'
+        Assert ($calls[1].prompt -match 'The value is new') 'Claude did not get the card.'
+        Assert ((Get-Value $scene) -eq 'newer') 'The change is not on main.'
+    }
+    Test 'without an answer from Claude the normal model reviews' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good) -Reviewer @(@{ limit = $true }) -Model @{ reviewer = 'claude-test' }
+        $log = Start-Builder $scene
+        Assert ((@(Get-Calls $scene | ForEach-Object { "$($_.role):$($_.model)" }) -join ' ') -match '^implementer:gpt\S+ reviewer:claude-test reviewer:gpt\S+$') "The calls are wrong.`n$log"
+        Assert ((Get-GitHub $scene).cards[0].status -eq 'Done') "The card is not Done.`n$log"
+        Assert ($log -match 'Claude gave no review') 'The log does not say why.'
+    }
+    Test 'protected files are put back' {
+        $cheat = @{ files = @{ 'value.txt' = "bad`n"; 'check.ps1' = "'fine'`n" } }
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($cheat, $good)
+        [void](Start-Builder $scene)
+        $calls = @(Get-Calls $scene)
+        Assert ($calls[1].prompt -match 'protected files: check\.ps1') 'The implementer was not told.'
+        Assert ((Get-Value $scene 'check.ps1') -match 'VALUE_IS_BAD') 'The check was changed on main.'
+    }
+    Test 'a usage limit gives the card back and stops the queue' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @(@{ limit = $true }, $good)
+        [void](Start-Builder $scene)
+        Assert ((Get-GitHub $scene).cards[0].status -eq 'Approved') 'The card did not go back to the queue.'
+        $log = Start-Builder $scene
+        Assert ($log -match 'No card will be claimed before' -and @(Get-Calls $scene).Count -eq 1) 'Builder went on during the limit.'
+        Remove-Item "$($scene.Builder)\runs\usage-limit-until.txt"
+        [void](Start-Builder $scene)
+        Assert ((Get-GitHub $scene).cards[0].status -eq 'Done') 'Builder did not continue after the limit.'
+    }
+    Test 'a broken base branch costs no model call' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good) -Files @{ 'value.txt' = "bad`n" }
+        [void](Start-Builder $scene)
+        Assert (@(Get-Calls $scene).Count -eq 0) 'A model was called.'
+        Assert ((Get-GitHub $scene).cards[0].status -eq 'Approved') 'The card did not go back to the queue.'
+    }
+    Test 'three failed attempts block the card, the last with the stronger model, and a hint starts again' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($bad, $bad, $bad) -Workflow @{ maxIterations = 1; maxRepairs = 0; cardsPerLaunch = 1 }
+        foreach ($attempt in 1..3) { [void](Start-Builder $scene) }
+        $strong = (Get-Content -Raw "$root\config\settings.json" | ConvertFrom-Json).model.escalated
+        $models = @((Get-Calls $scene).model)
+        Assert ($models.Count -eq 3 -and $models[0] -ne $strong -and $models[1] -ne $strong -and $models[2] -eq $strong) "The models were: $($models -join ', ')"
+        Assert ((Get-GitHub $scene).cards[0].status -eq 'Blocked') 'The card is not Blocked.'
+        Set-Plan $scene -Implementer @($good)
+        Edit-GitHub $scene { param($g) $g.cards[0].body += "`n`n## Hint`n`nWrite the word new."; $g.cards[0].status = 'Approved' }
+        [void](Start-Builder $scene)
+        $last = (Get-Calls $scene) | Where-Object role -EQ 'implementer' | Select-Object -Last 1
+        Assert ($last.model -ne $strong) 'The count did not start again.'
+        Assert ($last.prompt -match 'Its edits are in the worktree') 'The work of the earlier attempt was thrown away.'
+        Assert ((Get-GitHub $scene).cards[0].status -eq 'Done') 'The card is not Done.'
+    }
+    Test 'the priority decides the order' {
+        $scene = New-Scene -Cards @((New-Card 1 -Priority 20), (New-Card 2 -Priority 10)) -Implementer @($good) -Workflow @{ cardsPerLaunch = 1 }
+        [void](Start-Builder $scene)
+        Assert ((Get-GitHub $scene).cards[1].status -eq 'Done') 'Card 2 was not first.'
+    }
+    Test 'without issue fields a Priority line in the card decides' {
+        $text = "Priority: 5`n`n## Acceptance criteria`n`n- [ ] New."
+        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2 -Body $text)) -Implementer @($good) -Workflow @{ cardsPerLaunch = 1 }
+        Edit-GitHub $scene { param($g) $g.priorityError = "Field 'issueFieldValues' doesn't exist on type 'Issue'" }
+        $log = Start-Builder $scene
+        Assert ((Get-GitHub $scene).cards[1].status -eq 'Done') "Card 2 was not first.`n$log"
+    }
+    Test 'another error in the priorities is not hidden' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good)
+        Edit-GitHub $scene { param($g) $g.priorityError = 'HTTP 502: Bad Gateway' }
+        $log = Start-Builder $scene
+        Assert ($log -match '502' -and @(Get-Calls $scene).Count -eq 0) 'Builder went on without the order of the cards.'
+    }
+    Test 'planned cards wait for their prerequisites' {
+        $text = "## Acceptance criteria`n`n- [ ] New.`n`n## Prerequisites`n`n- #{0}"
+        $scene = New-Scene -Cards @((New-Card 1 -Status 'Done' -State 'CLOSED'), (New-Card 2 -Status 'Backlog' -Body ($text -f 3)), (New-Card 3 -Status 'Backlog' -Body ($text -f 1))) -Implementer @($good) -Workflow @{ cardsPerLaunch = 1 }
+        [void](Start-Builder $scene -Options '-Once', '-AutoMerge', '-ReleasePlanned')
+        $github = Get-GitHub $scene
+        Assert ($github.cards[2].status -eq 'Done' -and $github.cards[1].status -eq 'Backlog') "The order was: $($github.history -join ', ')"
+    }
+    Test 'a card without acceptance criteria is skipped' {
+        $scene = New-Scene -Cards @(New-Card 1 -Body 'Make it nice.')
+        $log = Start-Builder $scene
+        Assert ($log -match 'Skipping #1' -and @(Get-Calls $scene).Count -eq 0) 'The card was not skipped.'
+    }
+    Test 'your own uncommitted work is left alone' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good)
+        'mine' | Set-Content "$($scene.Project)\value.txt"
+        [void](Start-Builder $scene)
+        Assert ((Get-Content "$($scene.Project)\value.txt") -eq 'mine' -and @(Get-Calls $scene).Count -eq 0) 'Builder started anyway.'
+    }
+    Test 'changes in line endings only are not part of the work' {
+        $edit = @{ files = @{ 'value.txt' = "new`n"; 'made.import' = "one`r`ntwo`r`n" } }
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($edit) -Files @{ 'made.import' = "one`ntwo`n" } -Config @{ lineEndingNoise = @('*.import') }
+        [void](Start-Builder $scene)
+        Assert ((git -C $scene.Remote diff --name-only 'main^1' main | Out-String).Trim() -eq 'value.txt') 'Another file was changed as well.'
+    }
+    # The stand-in for the pictures writes the next time from a list. The order is: before the
+    # change, after it, a round that is not used, and then new and old in turns.
+    foreach ($case in @(
+        @{ Name = 'one disturbed speed measurement does not count'; Times = 10, 12, 10, 10, 10, 19, 10, 10, 10; Calls = 9; Difference = '0\.0' }
+        @{ Name = 'a real slowdown is still seen after a disturbed measurement'; Times = 10, 12, 10, 13, 10, 13, 19, 13, 10; Calls = 9; Difference = '3\.0' }
+        @{ Name = 'steady speed measurements are taken twice'; Times = 10, 12, 10, 13, 10, 13, 10; Calls = 7; Difference = '3\.0' }
+    )) {
+        Test $case.Name {
+            $pictures = "`$file = `"`$env:BUILDER_TEST_STATE\times.json`"; `$times = @(Get-Content -Raw `$file | ConvertFrom-Json)`n" +
+                "New-Item -ItemType Directory -Force out | Out-Null; Set-Content out/start.png x`n" +
+                "@{ views = @(@{ name = 'start'; gpuMs = `$times[0] }) } | ConvertTo-Json -Depth 5 | Set-Content out/views.json`n" +
+                "ConvertTo-Json @(`$times | Select-Object -Skip 1) | Set-Content `$file; Add-Content `"`$env:BUILDER_TEST_STATE\calls.txt`" x`n"
+            $body = "## Goal`n`nChange the value.`n`n## Acceptance criteria`n`n- [ ] No view is more than 1 ms slower.`n`n## Visual check`n`n- start"
+            $scene = New-Scene -Cards @(New-Card 1 -Body $body) -Implementer @($good) -Files @{ 'pictures.ps1' = $pictures; '.gitignore' = "out/`n" } -Config @{
+                capture = @{ command = 'pwsh'; arguments = @('-NoProfile', '-File', 'pictures.ps1'); outputDirectory = 'out' }
+                speedCheck = @{ milliseconds = 1.0; prepare = @() }
+            }
+            ConvertTo-Json $case.Times | Set-Content "$($scene.Path)\times.json"
+            $log = Start-Builder $scene
+            $calls = @(Get-Content "$($scene.Path)\calls.txt").Count
+            Assert ($calls -eq $case.Calls) "The speed was measured $calls times.`n$log"
+            $review = @(Get-Calls $scene | Where-Object role -eq 'reviewer')[0].prompt
+            Assert ($review -match "`"differenceMs`": $($case.Difference)") "The reviewer got other numbers.`n$review"
+        }
+    }
+    Test 'over the limit for the whole program, a change that adds cost is sent back' {
+        $pictures = "`$file = `"`$env:BUILDER_TEST_STATE\times.json`"; `$times = @(Get-Content -Raw `$file | ConvertFrom-Json)`n" +
+            "New-Item -ItemType Directory -Force out | Out-Null; Set-Content out/start.png x`n" +
+            "@{ views = @(@{ name = 'start'; gpuMs = `$times[0] }) } | ConvertTo-Json -Depth 5 | Set-Content out/views.json`n" +
+            "ConvertTo-Json @(`$times | Select-Object -Skip 1) | Set-Content `$file`n"
+        $body = "## Goal`n`nChange the value.`n`n## Acceptance criteria`n`n- [ ] The value is new.`n`n## Visual check`n`n- start"
+        # The card itself allows 5 ms, so only the limit of 11 ms for everything can stop it.
+        $scene = New-Scene -Cards @(New-Card 1 -Body $body) -Implementer @($good) -Workflow @{ maxIterations = 1; maxAttempts = 1 } -Files @{ 'pictures.ps1' = $pictures; '.gitignore' = "out/`n" } -Config @{
+            capture = @{ command = 'pwsh'; arguments = @('-NoProfile', '-File', 'pictures.ps1'); outputDirectory = 'out' }
+            speedCheck = @{ milliseconds = 5.0; maxAverageMilliseconds = 11; prepare = @() }
+        }
+        ConvertTo-Json @(10, 12, 10, 12, 10, 12, 10) | Set-Content "$($scene.Path)\times.json"
+        $log = Start-Builder $scene
+        $github = Get-GitHub $scene
+        Assert ($github.cards[0].status -ne 'Done') "The slow change was merged.`n$log"
+        Assert ($github.comments[0].body -match 'whole is too slow') "The comment does not say why.`n$($github.comments[0].body)"
+    }
+    $patch = "diff --git a/value.txt b/value.txt`n--- a/value.txt`n+++ b/value.txt`n@@ -1 +1 @@`n-{0}`n+new`n"
+    $finished = "## Goal`n`nChange the value.`n`n## Acceptance criteria`n`n- [ ] The value is new.`n`n## Finished code`n`n``````diff`n{0}``````"
+    Test 'finished code in the card needs no implementer, and the normal model reviews it' {
+        $scene = New-Scene -Cards @(New-Card 1 -Body ($finished -f ($patch -f 'old'))) -Model @{ reviewer = 'claude-test' }
+        $log = Start-Builder $scene
+        Assert ((Get-Value $scene) -eq 'new') "The code of the card is not on main.`n$log"
+        Assert ((@(Get-Calls $scene | ForEach-Object { "$($_.role):$($_.model)" }) -join ' ') -match '^reviewer:gpt\S+$') "The calls are wrong.`n$log"
+    }
+    Test 'finished code that does not fit any more goes to the implementer' {
+        $scene = New-Scene -Cards @(New-Card 1 -Body ($finished -f ($patch -f 'something else'))) -Implementer @($good)
+        $log = Start-Builder $scene
+        Assert ((Get-Value $scene) -eq 'new') "The change is not on main.`n$log"
+        Assert (@(Get-Calls $scene)[0].prompt -match 'could not be applied by itself') 'The implementer did not hear about it.'
+    }
+    Test 'extra rules of the project reach the implementer, letters like æøå too' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good) -Config @{ implementerRules = @('Skriv på dansk: æøå.') }
+        [void](Start-Builder $scene)
+        Assert (@(Get-Calls $scene)[0].prompt -match '- Skriv på dansk: æøå\.') 'The rule is missing.'
+        Assert (@(Get-Calls $scene)[0].prompt -notmatch '\{\{') 'A place in the prompt was not filled in.'
+    }
+    Test 'the usage report counts each call once' {
+        $data = Join-Path $work 'usage'
+        New-Item -ItemType Directory -Force -Path "$data\runs\r1\iteration-01", "$data\sessions\my-app" | Out-Null
+        '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}' | Set-Content "$data\runs\r1\iteration-01\implementer-1.stdout.jsonl"
+        '{"type":"result","modelUsage":{"claude-test":{}},"usage":{"input_tokens":2,"cache_creation_input_tokens":300,"cache_read_input_tokens":7,"output_tokens":20}}' | Set-Content "$data\runs\r1\iteration-01\reviewer-claude.stdout.jsonl"
+        # The same answer is written twice, as Claude Code does.
+        $line = '{"type":"assistant","timestamp":"' + (Get-Date).ToUniversalTime().ToString('o') + '","message":{"id":"msg_1","model":"claude-test","usage":{"input_tokens":1,"cache_creation_input_tokens":80,"cache_read_input_tokens":900,"output_tokens":33}}}'
+        $line, $line | Set-Content "$data\sessions\my-app\s.jsonl"
+        $report = & pwsh -NoProfile -File "$root\Get-Usage.ps1" -DataFolder $data -Sessions '*app*' -SessionRoot "$data\sessions" 2>&1 | Out-String
+        Assert ($report -match 'implementer\s+unknown\s+1\s+600\s+400\s+50') "The implementer is wrong.`n$report"
+        Assert ($report -match 'reviewer\s+claude-test\s+1\s+302\s+7\s+20') "The reviewer is wrong.`n$report"
+        Assert ($report -match 'assistant\s+claude-test\s+1\s+81\s+900\s+33') "The assistant is wrong.`n$report"
+    }
+    Test 'CheckOnly explains a wrong status name' {
+        $scene = New-Scene -Cards @(New-Card 1)
+        Assert ((Start-Builder $scene -Options '-CheckOnly') -match 'setup check passed') 'A correct setup did not pass.'
+        $file = "$($scene.Project)\.builder\config.json"
+        (Get-Content -Raw $file).Replace('"Approved"', '"Ready"') | Set-Content $file
+        Assert ((Start-Builder $scene -Options '-CheckOnly') -match "status 'Ready' is not an option") 'The wrong name was not reported.'
+    }
+    if ($null -ne $dotnet) {
+        Test 'quick compile finds errors in C#' {
+            $env:PATH += ";$(Split-Path -Parent $dotnet.Source)"
+            $files = @{ 'Shop.csproj' = '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net' + (& dotnet --version).Split('.')[0] + '.0</TargetFramework></PropertyGroup></Project>'; 'Program.cs' = "System.Console.WriteLine(1);`n"; 'check.ps1' = "dotnet build --nologo -v quiet`nexit `$LASTEXITCODE`n" }
+            $edit = @{ files = @{ 'Program.cs' = "System.Console.WriteLine(oops);`n" }; run = "powershell -NoProfile -File .fast/compile/compile.ps1 | Set-Content `$env:BUILDER_TEST_STATE\compile.txt; 'System.Console.WriteLine(2);' | Set-Content Program.cs; powershell -NoProfile -File .fast/compile/compile.ps1 | Add-Content `$env:BUILDER_TEST_STATE\compile.txt" }
+            $scene = New-Scene -Cards @(New-Card 1) -Implementer @($edit) -Files $files -Config @{ quickCompile = @{ directory = '.fast/compile' } }
+            $log = Start-Builder $scene
+            Assert (@(Get-Calls $scene)[0].prompt -match 'Command: powershell -NoProfile -File \.fast/compile/compile\.ps1') "The command was not offered.`n$log"
+            $said = Get-Content -Raw "$($scene.Path)\compile.txt"
+            Assert ($said -match 'CS0103' -and $said -match 'COMPILES') "The compiler said: $said"
+        }
+    } else { Write-Host 'SKIP  quick compile finds errors in C# (dotnet is not installed)' }
+} finally {
+    $env:PATH = $savedPath
+    foreach ($name in $changed) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+    if ($Keep -or $failed.Count) { Write-Host "Files of the tests: $work" }
+    else { Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue }
+}
+Write-Host "$($count - $failed.Count) of $count tests passed."
+exit ([int]($failed.Count -gt 0 -or $count -eq 0))
