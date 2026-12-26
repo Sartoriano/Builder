@@ -25,7 +25,7 @@ These values are for this computer. To use your own, write only the values that 
 | `model.reviewerEffort` | How long the Claude reviewer thinks. |
 | `workflow.maxIterations` | Rounds of writing and reviewing in one attempt. |
 | `workflow.maxRepairs` | How often errors of the checks go back in one round. |
-| `workflow.maxAttempts` | Attempts per card text. After that the card is Blocked. |
+| `workflow.maxAttempts` | Maximum attempts per card text. Builder retries failed attempts automatically with `-AutoMerge`. |
 | `workflow.batchMinutes` | After this many minutes no new step starts. The next start continues the work. |
 | `workflow.freeContinuations` | How often running out of time does not count as an attempt. |
 | `workflow.cardsPerLaunch` | Cards per start with `-Once`. |

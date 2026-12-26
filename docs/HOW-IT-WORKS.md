@@ -14,8 +14,8 @@ flowchart TD
     rounds -- yes --> code
     review -- yes --> pr["Pull request"]
     pr -- "with -AutoMerge" --> done["Merged. Card is Done"]
-    pr -- "without" --> person["You review and merge"]
-    rounds -- no --> attempts{"Attempts left?"}
+    pr -- "without" --> person["You review and merge,<br/>then mark the card Done"]
+    rounds -- no --> attempts{"AutoMerge enabled<br/>and attempts left?"}
     attempts -- "yes: Approved again" --> board
     attempts -- no --> blocked["Card is Blocked.<br/>Change its text for new attempts"]
 
@@ -29,6 +29,8 @@ flowchart TD
 
 - An attempt has up to `maxIterations` rounds. In each round, errors of the checks go back up
   to `maxRepairs` times. That costs no review.
+- After a failed attempt, Builder puts the card back in Approved only when `-AutoMerge`
+  is enabled and there are attempts left. Otherwise the card is Blocked.
 - The next attempt continues from the code of the last one and gets the reviewer's findings.
   If that code no longer fits the main branch, it gets the findings only.
 - The last attempt uses the stronger model `escalated`, if you have set one.

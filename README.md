@@ -12,7 +12,7 @@ flowchart LR
     review --> done["<b>5. Pull request</b><br/>Merged by you<br/>or by Builder"]
     checks -. "errors" .-> code
     review -. "findings" .-> code
-    code -. "no attempts left" .-> blocked["<b>Blocked</b><br/>The card needs you"]
+    code -. "no automatic retry" .-> blocked["<b>Blocked</b><br/>The card needs you"]
 
     classDef person fill:#e8e4f8,stroke:#6b5bb5,color:#222
     classDef ai fill:#e1effc,stroke:#2b6cb0,color:#222
@@ -51,7 +51,8 @@ for the AI work and the [GitHub CLI](https://cli.github.com) for the board.
 2. It checks that your main branch passes its own checks.
 3. The implementer writes the code. If a check fails, the error text goes straight back.
 4. A separate reviewer compares the change with the acceptance criteria of the card.
-5. The work becomes a pull request, or the card gets another attempt, or it is Blocked.
+5. If the checks and review pass, Builder opens a pull request. After a failed attempt,
+   Builder retries only with `-AutoMerge` and attempts left. Otherwise it marks the card Blocked.
 
 [How it works](docs/HOW-IT-WORKS.md) shows every step, with attempts and time limits.
 
@@ -89,10 +90,10 @@ Codex CLI with an account. The AI calls use the plan or the credits of that acco
 | Option | What it does |
 |---|---|
 | `-DataFolder` | A folder of your own for the runs, the private copies and `builder-settings.json`. Without it they are kept in the Builder folder. |
-| `-CheckOnly` | Checks the setup. Takes no card. |
+| `-CheckOnly` | Checks the setup, including whether the test commands are available. Stops before running the tests or taking a card. |
 | `-Once` | Does a few waiting cards (`cardsPerLaunch`), one after another, and stops. |
 | `-AutoMerge` | Merges work that passed the checks and the review. |
-| `-ReleasePlanned` | When nothing is approved, approves the next card from the backlog whose prerequisites are done. |
+| `-ReleasePlanned` | When no approved card is ready, approves the next eligible Backlog card with the `agent-planned` label and at least one prerequisite. Every prerequisite must be closed and marked Done. |
 
 Without `-Once`, Builder keeps watching the board until its time is over
 (`batchMinutes`) or you press Ctrl+C.

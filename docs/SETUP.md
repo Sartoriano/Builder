@@ -54,8 +54,8 @@ adds by itself, tells Builder what to do:
 |---|---|
 | Backlog | Not yet. Builder leaves it alone, unless you use `-ReleasePlanned`. |
 | Approved | Builder may start it. |
-| In progress | Builder is working on it. Do not edit it now. |
-| Blocked | All attempts failed. It needs you. |
+| In progress | Builder is working on it or has opened a pull request for you to merge. |
+| Blocked | The run needs your attention. Read the latest comment on the issue. |
 | Done | Merged. |
 
 To see the queue as columns, open the board on GitHub, choose **New view**, then **Board**,
@@ -81,6 +81,8 @@ pwsh -File run.ps1 -ProjectRoot C:\code\my-app -CheckOnly
 ```
 
 It ends with `Builder setup check passed.`, or says what is wrong.
+This confirms the configured check commands are available. During a card run, Builder
+[checks the base branch or reuses a recent pass](HOW-IT-WORKS.md#checks-that-are-not-repeated).
 
 ## 5. Your first card
 
@@ -95,7 +97,12 @@ pwsh -File run.ps1 -ProjectRoot C:\code\my-app -Once
 ```
 
 A small card takes a few minutes. Then there is a pull request for you to look at. Read it
-carefully. When you trust the results, add `-AutoMerge`.
+carefully. If you merge it yourself, set **Agent queue** to **Done** on the issue. If the
+pull request covers several cards, mark each one Done. A card can count as a prerequisite
+only once its issue is closed and its queue status is Done.
+
+When you trust the results, add `-AutoMerge` to let Builder merge the pull request and
+mark the cards Done.
 
 ## 6. Let it start by itself
 
