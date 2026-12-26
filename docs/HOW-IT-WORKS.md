@@ -3,7 +3,7 @@
 ```mermaid
 flowchart TD
     board["GitHub board<br/>card is Approved"] --> claim["Card is set to In progress.<br/>New private copy of your main branch, plus<br/>the work of an earlier attempt if there is one"]
-    claim --> base{"Does the main branch<br/>pass its own checks?<br/>(two tries)"}
+    claim --> base{"Does the main branch<br/>pass its own checks?<br/>(two tries; skipped when this<br/>version passed in the last 24 hours)"}
     base -- no --> pause["Card back to Approved.<br/>Wait until the branch changes,<br/>at most 20 minutes"]
     base -- yes --> code["The implementer writes the code<br/>in the Codex sandbox"]
     code --> gate{"Do your checks pass?"}
@@ -41,6 +41,33 @@ flowchart TD
 
 A card may bring its own [finished code](CARDS.md#the-fast-lane-finished-code). Then Builder
 skips the implementer and starts with the checks.
+
+## Checks that are not repeated
+
+Before a card starts, Builder checks the main branch, so that a card is never blamed for an
+old mistake. After a merge, the main branch is usually exactly the version that Builder has
+just tested. Builder remembers the fingerprint of all files (the Git tree) of every version
+that passed, in `tested-versions.txt` in the folder with the runs. It skips the first round of
+checks when the fingerprint is the same and not older than 24 hours. One changed file, by
+anybody, gives another fingerprint, and then all checks run.
+
+A project with pictures or a quick compile needs `speedCheck.prepare` in its `config.json` for
+this: the steps that make a new copy ready without running the checks. Without them, Builder
+always checks.
+
+## Bundles
+
+Testing often takes longer than writing. With `workflow.cardsPerBundle` set to 3, up to three
+cards share one round of checks, pictures and review, and one pull request that closes them all.
+
+- Only cards with [finished code](CARDS.md#the-fast-lane-finished-code) can share a run. The
+  next cards in the queue join when their code fits on top of the first one. A card may join
+  when its prerequisites are done or in the same bundle.
+- The speed limit of the first card counts for the whole bundle.
+- When a check fails or the reviewer finds something, the bundle is split. The first card goes
+  on alone in the same run. The others go back to their place, and each of them runs alone
+  next time. So one bad card never takes the others down.
+- The price: one pull request holds more than one change, so undoing only one takes more work.
 
 ## What the reviewer sees
 

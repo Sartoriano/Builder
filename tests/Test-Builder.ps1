@@ -370,6 +370,89 @@ try {
         Assert ((Get-Value $scene) -eq 'new') "The change is not on main.`n$log"
         Assert (@(Get-Calls $scene)[0].prompt -match 'could not be applied by itself') 'The implementer did not hear about it.'
     }
+    # Counts how often the checks ran.
+    $counting = "Add-Content `"`$env:BUILDER_TEST_STATE\checks.txt`" x`nif ((Get-Content -Raw value.txt) -match 'bad') { 'VALUE_IS_BAD'; exit 1 }`n'fine'`n"
+    function Get-CheckCount($Scene) { @(Get-Content "$($Scene.Path)\checks.txt").Count }
+    # A card whose finished code makes one new file, or changes value.txt.
+    function New-FinishedCard([int] $Number, [string] $Word, [string] $File = '', [string] $Status = 'Approved', [string] $After = '') {
+        $code = if ($File) { "diff --git a/$File b/$File`nnew file mode 100644`n--- /dev/null`n+++ b/$File`n@@ -0,0 +1 @@`n+$Word`n" } else { "diff --git a/value.txt b/value.txt`n--- a/value.txt`n+++ b/value.txt`n@@ -1 +1 @@`n-old`n+$Word`n" }
+        $body = $finished -f $code
+        if ($After) { $body += "`n`n## Prerequisites`n`n- #$After" }
+        return New-Card $Number -Body $body -Status $Status
+    }
+    Test 'a version that has just passed is not tested again' {
+        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2)) -Implementer @($good, @{ files = @{ 'value.txt' = "newer`n" } }) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1 }
+        [void](Start-Builder $scene)
+        Assert ((Get-CheckCount $scene) -eq 2) "The first card needed $(Get-CheckCount $scene) test rounds."
+        $log = Start-Builder $scene
+        Assert ((Get-CheckCount $scene) -eq 3 -and (Get-Value $scene) -eq 'newer') "Both cards needed $(Get-CheckCount $scene) test rounds.`n$log"
+    }
+    Test 'a version with somebody else''s change is tested first' {
+        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2)) -Implementer @($good, @{ files = @{ 'other.txt' = "x`n" } }) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1 }
+        [void](Start-Builder $scene)
+        git -C $scene.Project pull -q 2>&1 | Out-Null
+        'bad' | Set-Content "$($scene.Project)\value.txt"
+        git -C $scene.Project commit -qam 'By hand'; git -C $scene.Project push -q 2>&1 | Out-Null
+        $log = Start-Builder $scene
+        Assert ((Get-GitHub $scene).cards[1].status -eq 'Approved' -and @(Get-Calls $scene | Where-Object role -EQ 'implementer').Count -eq 1) "The broken version was not noticed.`n$log"
+    }
+    Test 'an old test result does not count' {
+        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2)) -Implementer @($good, @{ files = @{ 'value.txt' = "newer`n" } }) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1 }
+        [void](Start-Builder $scene)
+        $file = "$($scene.Builder)\runs\tested-versions.txt"
+        Get-Content $file | ForEach-Object { "$(($_ -split ' ')[0]) $([datetime]::UtcNow.AddHours(-25).ToString('o'))" } | Set-Content "$file.new"; Move-Item -Force "$file.new" $file
+        [void](Start-Builder $scene)
+        Assert ((Get-CheckCount $scene) -eq 4) "There were $(Get-CheckCount $scene) test rounds."
+    }
+    Test 'cards with finished code share one run' {
+        # Card 4 needs card 3, which is in the same bundle. Card 2 has no finished code.
+        $scene = New-Scene -Cards @((New-FinishedCard 1 'new'), (New-Card 2 -Status 'Backlog'), (New-FinishedCard 3 'three' 'three.txt' 'Backlog' 1), (New-FinishedCard 4 'four' 'four.txt' 'Backlog' 3), (New-FinishedCard 5 'five' 'five.txt')) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1; cardsPerBundle = 3 }
+        $log = Start-Builder $scene -Options '-Once', '-AutoMerge', '-ReleasePlanned'
+        $github = Get-GitHub $scene
+        Assert ((@($github.cards.status) -join ' ') -eq 'Done Backlog Done Done Approved') "The cards are: $(@($github.cards.status) -join ' ')`n$log"
+        Assert ((Get-Value $scene) -eq 'new' -and (Get-Value $scene 'three.txt') -eq 'three' -and (Get-Value $scene 'four.txt') -eq 'four') 'Not all code is on main.'
+        Assert (@($github.pulls).Count -eq 1 -and @($github.cards | Where-Object state -EQ 'CLOSED').Count -eq 3) 'The pull request does not close all cards.'
+        Assert ((Get-CheckCount $scene) -eq 2 -and @(Get-Calls $scene).Count -eq 1) 'The cards did not share the checks and the review.'
+        Assert (@(Get-Calls $scene)[0].prompt -match 'Card #1' -and @(Get-Calls $scene)[0].prompt -match 'Card #4') 'The reviewer did not get all cards.'
+        Assert (@($github.comments | Where-Object body -Match 'together with card #1').Count -eq 2) 'The other cards have no comment.'
+    }
+    Test 'without the setting every card has a run of its own' {
+        $scene = New-Scene -Cards @((New-FinishedCard 1 'new'), (New-FinishedCard 2 'two' 'two.txt')) -Workflow @{ cardsPerLaunch = 1 }
+        [void](Start-Builder $scene)
+        Assert ((@((Get-GitHub $scene).cards.status) -join ' ') -eq 'Done Approved') 'The cards were built together.'
+    }
+    Test 'a bundle that fails the checks is split, and the cards run alone' {
+        $scene = New-Scene -Cards @((New-FinishedCard 1 'one' 'one.txt'), (New-FinishedCard 2 'bad' '' 'Backlog' 9), (New-FinishedCard 3 'three' 'three.txt'), (New-Card 9 -Status 'Done' -State 'CLOSED')) -Files @{ 'check.ps1' = $counting } -Implementer @($good) -Workflow @{ cardsPerLaunch = 1; cardsPerBundle = 3; maxRepairs = 0; maxIterations = 1 }
+        $log = Start-Builder $scene -Options '-Once', '-AutoMerge', '-ReleasePlanned'
+        Assert ((@((Get-GitHub $scene).cards.status) -join ' ') -eq 'Done Backlog Approved Done') "The cards are: $(@((Get-GitHub $scene).cards.status) -join ' ')`n$log"
+        Assert ((Get-Value $scene) -eq 'old' -and (Get-Value $scene 'one.txt') -eq 'one') 'The wrong code is on main.'
+        Assert (@(git -C $scene.Remote ls-tree --name-only main) -notcontains 'three.txt') 'The code of a card that left the bundle is on main.'
+        $log = Start-Builder $scene -Options '-Once', '-AutoMerge', '-ReleasePlanned'
+        Assert ((@((Get-GitHub $scene).cards.status) -join ' ') -eq 'Done Backlog Done Done' -and $log -notmatch 'joins this run') "Card 3 did not run alone.`n$log"
+    }
+    Test 'a bundle that the reviewer refuses is split' {
+        $scene = New-Scene -Cards @((New-FinishedCard 1 'one' 'one.txt'), (New-FinishedCard 2 'two' 'two.txt')) -Reviewer @(@{ severity = 'high'; title = 'Two is wrong' }) -Workflow @{ cardsPerLaunch = 1; cardsPerBundle = 3; maxIterations = 1 }
+        $log = Start-Builder $scene
+        Assert ((@((Get-GitHub $scene).cards.status) -join ' ') -eq 'Done Approved') "The cards are: $(@((Get-GitHub $scene).cards.status) -join ' ')`n$log"
+        Assert (@(Get-Calls $scene).Count -eq 2 -and @(Get-Calls $scene)[1].prompt -notmatch 'Card #2') 'The first card was not reviewed alone.'
+        Assert (@(git -C $scene.Remote ls-tree --name-only main) -notcontains 'two.txt') 'The refused code is on main.'
+    }
+    Test 'code that does not fit on top stays out of the bundle' {
+        $scene = New-Scene -Cards @((New-FinishedCard 1 'new'), (New-FinishedCard 2 'other'), (New-FinishedCard 3 'three' 'three.txt')) -Workflow @{ cardsPerLaunch = 1; cardsPerBundle = 3 }
+        $log = Start-Builder $scene
+        Assert ((@((Get-GitHub $scene).cards.status) -join ' ') -eq 'Done Approved Done' -and (Get-Value $scene) -eq 'new') "The cards are: $(@((Get-GitHub $scene).cards.status) -join ' ')`n$log"
+    }
+    Test 'a bundle that was cut off starts again from the cards' {
+        $scene = New-Scene -Cards @((New-FinishedCard 1 'one' 'one.txt'), (New-FinishedCard 2 'two' 'two.txt')) -Reviewer @(@{ limit = $true }) -Workflow @{ cardsPerLaunch = 1; cardsPerBundle = 3 }
+        $log = Start-Builder $scene
+        Assert ((@((Get-GitHub $scene).cards.status) -join ' ') -eq 'Approved Approved') "The cards are: $(@((Get-GitHub $scene).cards.status) -join ' ')`n$log"
+        Remove-Item "$($scene.Builder)\runs\usage-limit-until.txt"
+        # As if the computer went off in the middle of the run.
+        Remove-Item "$($scene.Builder)\runs\*\final.json"
+        Edit-GitHub $scene { param($g) $g.cards[1].status = 'In progress' }
+        $log = Start-Builder $scene
+        Assert ((@((Get-GitHub $scene).cards.status) -join ' ') -eq 'Done Done' -and $log -match "went back to 'Approved'" -and $log -notmatch 'Continuing from the work') "The cards are: $(@((Get-GitHub $scene).cards.status) -join ' ')`n$log"
+    }
     Test 'extra rules of the project reach the implementer, letters like æøå too' {
         $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good) -Config @{ implementerRules = @('Skriv på dansk: æøå.') }
         [void](Start-Builder $scene)

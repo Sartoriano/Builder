@@ -73,7 +73,7 @@ switch ("$($words[0]) $($words[1])") {
         $merge = git -C $remote -c user.name=Test -c user.email=test@example.com commit-tree "$head^{tree}" -p refs/heads/main -p $head -m 'Merge pull request'
         git -C $remote update-ref refs/heads/main $merge
         $pull.state = 'MERGED'
-        if ($pull.body -match 'Closes #(\d+)') { (Card ([int]$Matches[1])).state = 'CLOSED' }
+        foreach ($match in [regex]::Matches($pull.body, 'Closes #(\d+)')) { (Card ([int]$match.Groups[1].Value)).state = 'CLOSED' }
         Save
     }
     'pr view' { $github.pulls[[int]($words[2] -split '/')[-1] - 1].state }

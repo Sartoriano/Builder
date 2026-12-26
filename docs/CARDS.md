@@ -69,6 +69,9 @@ Builder applies it and goes straight to the checks and the review. No model has 
 code again. When a check fails or the reviewer finds something, the implementer takes over.
 The same happens when the files have changed so much that the code does not fit any more.
 
+Several cards with finished code can share one round of checks. See
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md#bundles).
+
 Finished code is always reviewed by the normal model, also when `model.reviewer` is set: the
 one who judges must not be the one who wrote it.
 
