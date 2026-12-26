@@ -56,6 +56,11 @@ The reviewer is the same model in a separate call, or a Claude model when you se
 The card goes back to the queue. Builder waits until the limit ends, at most six hours at a
 time. Delete `usage-limit-until.txt` in the folder with the runs to start again sooner.
 
+## Too many calls to GitHub
+
+GitHub allows a number of calls per hour and refuses short bursts. Builder then waits a minute
+and asks again, up to five times. Change `workflow.githubWaitSeconds` for another waiting time.
+
 ## What Builder changes in your own copy
 
 At every start it brings your main branch up to date and deletes the local branches of its

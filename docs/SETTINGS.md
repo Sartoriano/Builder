@@ -33,6 +33,7 @@ These values are for this computer. To use your own, write only the values that 
 | `workflow.speedCheckMinutes` | Time that must be left to measure the speed again. |
 | `workflow.implementerTimeoutSeconds` | Limit for one writing pass. |
 | `workflow.gateTimeoutSeconds` | Limit for one check. |
+| `workflow.githubWaitSeconds` | Wait before asking again when GitHub gets too many calls. Default 60. |
 | `workflow.pollIntervalSeconds` | How often Builder looks at the board without `-Once`. |
 | `storage.logs`, `storage.worktrees` | Where runs and private copies are kept, inside the data folder. A full path works too. |
 

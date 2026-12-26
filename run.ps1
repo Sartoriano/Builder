@@ -321,6 +321,8 @@ function Invoke-Git {
 }
 
 # Runs the GitHub CLI. A failure is an error, unless AllowFailure is given.
+# When GitHub refuses because of too many calls, nothing was changed. Then Builder waits and
+# asks again, so that finished work is not lost.
 function Invoke-Gh {
     param(
         [Parameter(Mandatory)] [string[]] $Arguments,
@@ -328,7 +330,13 @@ function Invoke-Gh {
         [switch] $AllowFailure
     )
 
-    $result = Invoke-ProcessCapture -FilePath 'gh' -Arguments $Arguments -WorkingDirectory $WorkingDirectory
+    $wait = Get-WorkflowNumber -Name 'githubWaitSeconds' -Default 60
+    for ($try = 1; ; $try++) {
+        $result = Invoke-ProcessCapture -FilePath 'gh' -Arguments $Arguments -WorkingDirectory $WorkingDirectory
+        if ($result.ExitCode -eq 0 -or $try -gt 5 -or $result.StdErr -notmatch 'rate limit') { break }
+        Write-Host "GitHub gets too many calls. Asking again in $wait seconds."
+        Start-Sleep -Seconds $wait
+    }
     if (-not $AllowFailure -and $result.ExitCode -ne 0) {
         throw "gh $($Arguments -join ' ') failed with exit code $($result.ExitCode).`n$(Get-ShortText (($result.StdOut + "`n" + $result.StdErr).Trim()) 12000)"
     }
