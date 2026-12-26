@@ -46,7 +46,7 @@ The order list shows the newest order first.
 | `## Acceptance criteria` | Required. At least one open checkbox. The reviewer goes through them one by one. |
 | `## Visual check` | The reviewer also gets pictures from before and after, if your project can make them. |
 | `## Human check` | For you. It never stops the card. |
-| `## Prerequisites` | Only lines like `- #12`. With `-ReleasePlanned`, a card in Backlog with the label `agent-planned` starts when all of them are closed and Done. |
+| `## Prerequisites` | Use one line per prerequisite, like `- #12`. To be eligible for `-ReleasePlanned`, a Backlog card needs the `agent-planned` label and at least one prerequisite. Every prerequisite must be closed and marked Done. Approve a card with no prerequisites yourself. |
 | `## Hint` | Help for the next attempt. Adding it keeps the work so far and gives new attempts. |
 | `## Finished code` | Code that is ready, in `diff` blocks. See below. |
 | `Priority: 40` | The order. Lower goes first. If your cards have a GitHub issue field called Priority, Builder uses that field instead. |
