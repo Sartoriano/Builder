@@ -848,7 +848,9 @@ function New-GateFeedback {
 function Invoke-CaptureStep {
     param(
         [Parameter(Mandatory)] [string] $WorktreePath,
-        [Parameter(Mandatory)] [string] $Destination
+        [Parameter(Mandatory)] [string] $Destination,
+        # Only these views, for a project that names an environment variable in speedCheck.viewsVariable. Empty means all.
+        [string[]] $Views = @()
     )
 
     # Optional rendered screenshots. A capture problem never fails a card.
@@ -858,7 +860,13 @@ function Invoke-CaptureStep {
         $source = Join-Path $WorktreePath ([string]$capture.outputDirectory)
         if (Test-Path -LiteralPath $source) { Get-ChildItem -LiteralPath $source -File | Remove-Item -Force }
         $arguments = @($capture.arguments | ForEach-Object { [string]$_ })
-        $result = Invoke-ProcessCapture -FilePath ([string]$capture.command) -Arguments $arguments -WorkingDirectory $WorktreePath -TimeoutSeconds 240
+        $variable = [string](Get-OptionalProperty -Object (Get-OptionalProperty -Object $config -Name 'speedCheck') -Name 'viewsVariable' -Default '')
+        try {
+            if ($variable -and $Views.Count -gt 0) { [Environment]::SetEnvironmentVariable($variable, ($Views -join ',')) }
+            $result = Invoke-ProcessCapture -FilePath ([string]$capture.command) -Arguments $arguments -WorkingDirectory $WorktreePath -TimeoutSeconds 240
+        } finally {
+            if ($variable) { [Environment]::SetEnvironmentVariable($variable, $null) }
+        }
         Write-TextFile -Path (Join-Path $Destination 'capture.log') -Content ($result.StdOut + "`n" + $result.StdErr)
         if (-not (Test-Path -LiteralPath $source)) { return @() }
         Get-ChildItem -LiteralPath $source -File | Copy-Item -Destination $Destination -Force
@@ -915,6 +923,26 @@ function Test-UnsteadyTimes {
     return $false
 }
 
+# Which views must be measured again? Every view that may be slower, and three ordinary ones as a
+# control. The middle difference of all views shows how far the computer itself drifted between the two
+# measurements, so a view that is slower than the others counts as well. Empty means: measure all.
+function Select-SpeedViews {
+    param(
+        [Parameter(Mandatory)] [hashtable] $Before,
+        [Parameter(Mandatory)] [hashtable] $After,
+        [Parameter(Mandatory)] [double] $Limit
+    )
+
+    $names = @($After.Keys | Where-Object { $Before.ContainsKey($_) } | Sort-Object)
+    if ($names.Count -eq 0) { return @() }
+    $drift = Get-MiddleValue -Values @($names | ForEach-Object { $After[$_] - $Before[$_] })
+    $suspect = @($names | Where-Object { $difference = $After[$_] - $Before[$_]; [Math]::Max($difference, $difference - $drift) -gt $Limit / 2 })
+    $control = @($names | Where-Object { $_ -notin $suspect } | Sort-Object { [Math]::Abs($After[$_] - $Before[$_] - $drift) } | Select-Object -First 3)
+    # Little to win, or nothing to compare with.
+    if ($suspect.Count -eq 0 -or $control.Count -lt 3 -or ($suspect.Count + 3) * 3 -gt $names.Count * 2) { return @() }
+    return @($suspect + $control)
+}
+
 # Drawing times drift by several milliseconds within an hour. When a view looks slower,
 # measure the old and the new version again, in turns. Do the same when most views look
 # faster: a slow moment before the change could hide a real slowdown. This only makes the
@@ -954,13 +982,17 @@ function Invoke-SpeedCheck {
         if (($batchDeadline - [datetime]::UtcNow).TotalMinutes -lt (Get-WorkflowNumber -Name 'speedCheckMinutes' -Default 10)) {
             return "$reason, but there was no time to measure both versions again. Times taken at different moments can differ by several milliseconds."
         }
+        # Only the views in doubt. All of them when everything looks faster, or near the limit for the whole program.
+        $chosen = @()
+        if ([string](Get-OptionalProperty -Object $compare -Name 'viewsVariable' -Default '') -and $slower.Count -gt 0 -and $faster.Count * 2 -le $common.Count -and
+            ($maximum -le 0 -or $averageAfter -le $maximum * 0.9)) { $chosen = @(Select-SpeedViews -Before $before -After $after -Limit $limit) }
         New-Item -ItemType Directory -Force -Path $directory | Out-Null
         [void](Invoke-Git -WorkingDirectory $repositoryRoot -Arguments @('worktree', 'add', '--detach', $basePath, $BaseSha))
         foreach ($step in @($compare.prepare)) {
             $result = Invoke-ProcessCapture -FilePath ([string]$step.command) -Arguments @($step.arguments | ForEach-Object { [string]$_ }) -WorkingDirectory $basePath -TimeoutSeconds 300
             if ($result.ExitCode -ne 0) { throw "Preparing the old version failed.`n$(Get-TailText -Text ($result.StdOut + "`n" + $result.StdErr))" }
         }
-        Write-Host 'Measuring the speed of the old and the new version in turns.'
+        Write-Host "Measuring the speed of the old and the new version in turns$(if ($chosen.Count -gt 0) { ", $($chosen.Count) of $($common.Count) views" })."
         $rounds = @{ old = @(); new = @() }
         # The first round only fills the caches of the old version. It is not used.
         foreach ($turn in 'old-0', 'new-1', 'old-1', 'new-2', 'old-2', 'new-3', 'old-3') {
@@ -972,12 +1004,12 @@ function Invoke-SpeedCheck {
             $side, $round = $turn -split '-'
             $target = Join-Path $directory $turn
             New-Item -ItemType Directory -Force -Path $target | Out-Null
-            [void](Invoke-CaptureStep -WorktreePath $(if ($side -eq 'old') { $basePath } else { $WorktreePath }) -Destination $target)
+            [void](Invoke-CaptureStep -WorktreePath $(if ($side -eq 'old') { $basePath } else { $WorktreePath }) -Destination $target -Views $chosen)
             $timesPath = Join-Path $target 'views.json'
             if (-not (Test-Path -LiteralPath $timesPath -PathType Leaf)) { throw "The capture $turn gave no times." }
             if ($round -ne '0') { $rounds[$side] += , (Get-ViewTimes -Path $timesPath) }
         }
-        $views = @(foreach ($name in $after.Keys | Sort-Object) {
+        $views = @(foreach ($name in $after.Keys | Where-Object { $chosen.Count -eq 0 -or $_ -in $chosen } | Sort-Object) {
             $old = @($rounds.old | Where-Object { $_.ContainsKey($name) } | ForEach-Object { $_[$name] })
             $new = @($rounds.new | Where-Object { $_.ContainsKey($name) } | ForEach-Object { $_[$name] })
             if ($old.Count -eq 0 -or $new.Count -eq 0) { continue }
@@ -987,7 +1019,9 @@ function Invoke-SpeedCheck {
         })
         if ($views.Count -eq 0) { throw 'No view could be compared.' }
         Write-JsonFile -Path (Join-Path $IterationDirectory 'speed-check.json') -Value $views
-        return "$reason, so Builder measured the old and the new version again in turns, $($rounds.new.Count) times each. These numbers are comparable. Use them, and not the two lists above, for every speed limit in the card: " + ($views | ConvertTo-Json -Depth 5)
+        $note = "$reason, so Builder measured the old and the new version again in turns, $($rounds.new.Count) times each. These numbers are comparable. Use them, and not the two lists above, for every speed limit in the card: " + ($views | ConvertTo-Json -Depth 5)
+        if ($chosen.Count -gt 0) { $note += "`nThe other views were not measured again: in the lists above none of them was more than $($limit / 2) ms slower, also not compared with the other views. They meet the speed limit." }
+        return $note
     } catch {
         Write-TextFile -Path (Join-Path $IterationDirectory 'speed-check-error.log') -Content $_.Exception.ToString()
         return 'The times before and after differ, but measuring both versions again failed. Times taken at different moments can differ by several milliseconds.'
@@ -1009,6 +1043,9 @@ function Get-SpeedCeilingFinding {
     $path = Join-Path $IterationDirectory 'speed-check.json'
     if ($maximum -le 0 -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
     $views = @(Read-JsonFile -Path $path)
+    # The average counts only when all views were measured. A part is only measured when the average is well below the limit.
+    $allPath = Join-Path $IterationDirectory 'views.json'
+    if ((Test-Path -LiteralPath $allPath -PathType Leaf) -and $views.Count * 3 -le (Get-ViewTimes -Path $allPath).Count * 2) { return $null }
     $before = [Math]::Round(($views | Measure-Object -Property beforeMs -Average).Average, 2)
     $after = [Math]::Round(($views | Measure-Object -Property afterMs -Average).Average, 2)
     if ($after -le $maximum -or $after - $before -le $averageNoise) { return $null }
