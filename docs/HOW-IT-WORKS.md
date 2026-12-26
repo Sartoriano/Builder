@@ -71,6 +71,9 @@ cards share one round of checks, pictures and review, and one pull request that 
   on alone in the same run. The others go back to their place, and each of them runs alone
   next time. So one bad card never takes the others down.
 - The price: one pull request holds more than one change, so undoing only one takes more work.
+- It only saves time when most bundles pass. A bundle that is split has done its checks for
+  nothing. In one project one of three bundles passed: it saved 17 minutes, and the two others
+  lost 28. Leave bundles off when your cards often need a second round.
 
 ## What the reviewer sees
 

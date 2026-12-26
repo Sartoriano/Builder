@@ -18,7 +18,7 @@ Builder works without an assistant too. Then you do these things yourself.
 
 ```mermaid
 flowchart LR
-    you(["You"]) -- "wishes and decisions" --> assistant["Assistant<br/>looks every 30 minutes"]
+    you(["You"]) -- "wishes and decisions" --> assistant["Assistant<br/>called when there is news"]
     assistant -- "new and better cards" --> board["GitHub board"]
     board --> builder["Builder<br/>looks every 5 minutes"]
     builder -- "merged work, or<br/>a card that is Blocked" --> board
@@ -73,7 +73,7 @@ You do not do the work of the cards yourself.
 
 Then start `claude` in that folder and say what you want.
 
-## The check every 30 minutes
+## What it does when there is news
 
 1. **Does the queue move?** Read the log and the newest folder in `runs`. A queue that stands
    still comes first.
@@ -83,22 +83,32 @@ Then start `claude` in that folder and say what you want.
 4. **What comes next?** Improve the waiting cards in the order of the queue. Split large
    ones, look up missing facts and try out uncertain parts.
 
-## Let it check by itself
+## Let it work by itself
+
+`Wait-ForNews.ps1` waits until something happened, prints it, and stops. Waiting costs no
+tokens, because no AI model is called. It reports:
+
+- a card that was merged, is ready, or failed
+- a queue without an approved card, or a used-up plan of the Codex CLI
+- a queue where nothing changed for 45 minutes (`-StillMinutes`)
+
+Each piece of news is told once. The script reads files on your PC. It does not ask GitHub.
 
 To have Claude Code look after the cards while you do something else, type this in the same
 window, with your own folders:
 
 ```text
-/loop 30m Check Builder. Read C:\code\my-app-cards\last-start.log, the newest folder in
-C:\code\my-app-cards\runs, and the board. If the queue stands still, find the cause. If a card
-failed twice at the same point, correct its text, add a "## Hint" section, or set it to
-Blocked. Then improve the next waiting cards. Never change a card that is In progress.
-Do not write the code of a card yourself. Ask me before you delete something, weaken a
-check, approve a card that somebody else wrote, or make a large change. Tell me only what
-is worth knowing.
+Look after Builder. Start this in the background, and start it again each time after you
+have dealt with its news:
+pwsh -File C:\code\Builder\Wait-ForNews.ps1 -DataFolder C:\code\my-app-cards -LogFile C:\code\my-app-cards\last-start.log
+If the queue stands still, find the cause. If a card failed twice at the same point, correct
+its text, add a "## Hint" section, or set it to Blocked. Never change a card that is In
+progress. Do not write the code of a card yourself. Ask me before you delete something,
+weaken a check, approve a card that somebody else wrote, or make a large change. Tell me
+only what is worth knowing.
 ```
 
-The checks run only while that Claude Code window is open. When you close it, Builder goes
+This works only while that Claude Code window is open. When you close it, Builder goes
 on with the cards that are approved.
 
 ## Good rules for an assistant
@@ -121,6 +131,7 @@ It uses its own plan or credits, next to those of the Codex CLI.
 pwsh -File C:\code\Builder\Get-Usage.ps1 -DataFolder C:\code\builder-data -Sessions '*my-app*'
 ```
 
-Look at it now and then. An assistant that checks the queue every half hour in one long
-conversation reads that whole conversation again each time, and can use more than the model
-that writes the code. Start a new conversation regularly.
+Look at it now and then. An assistant reads its whole conversation again each time it is
+called. When it looks every half hour in one long conversation, it can use more than the model
+that writes the code. So let it [wait for news](#let-it-work-by-itself), and start a new
+conversation regularly.
