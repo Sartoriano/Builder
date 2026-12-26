@@ -477,6 +477,25 @@ try {
         Assert ($report -match 'reviewer\s+claude-test\s+1\s+302\s+7\s+20') "The reviewer is wrong.`n$report"
         Assert ($report -match 'assistant\s+claude-test\s+1\s+81\s+900\s+33') "The assistant is wrong.`n$report"
     }
+    Test 'the news is told once' {
+        $data = Join-Path $work 'news'
+        $run = "$data\runs\20260101-000000-aaaaaaaa"; $next = "$data\runs\20260101-000100-bbbbbbbb"
+        New-Item -ItemType Directory -Force -Path $run, $next | Out-Null
+        '{"status":"merged","issue":1,"pullRequest":"old"}' | Set-Content "$run\final.json"
+        'No approved actionable issue is waiting.' | Set-Content "$data\start.log"
+        $look = { & pwsh -NoProfile -File "$root\Wait-ForNews.ps1" -DataFolder $data -LogFile "$data\start.log" -EverySeconds 1 2>&1 | Out-String }
+        '{"status":"blocked","issue":2,"review":{"summary":"The door is missing"}}' | Set-Content "$next\final.json"
+        Set-Content "$data\runs\news-told.txt" '20260101-000000-aaaaaaaa'
+        $first = & $look
+        Assert ($first -match 'Card #2 blocked: The door is missing' -and $first -match 'No approved card is ready' -and $first -notmatch 'Card #1') "The news is: $first"
+        # The next run did nothing for two hours.
+        $last = "$data\runs\20260101-000200-cccccccc"
+        New-Item -ItemType Directory -Path $last | Out-Null
+        'working' | Set-Content "$last\a.log"; 'Running the project checks.' | Set-Content "$data\start.log"
+        foreach ($file in "$last\a.log", "$data\start.log") { (Get-Item $file).LastWriteTime = (Get-Date).AddHours(-2) }
+        $second = & $look
+        Assert ($second -match 'Nothing changed for 45 minutes' -and $second -notmatch 'Card #') "The news is: $second"
+    }
     Test 'CheckOnly explains a wrong status name' {
         $scene = New-Scene -Cards @(New-Card 1)
         Assert ((Start-Builder $scene -Options '-CheckOnly') -match 'setup check passed') 'A correct setup did not pass.'
