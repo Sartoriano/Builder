@@ -25,19 +25,6 @@ function Url([int] $Number) { "https://github.com/example/$shop/issues/$Number" 
 # in Builder cannot go unnoticed.
 switch ("$($words[0]) $($words[1])") {
     'auth status' { 'Logged in to a stand-in.' }
-    'project field-list' {
-        @{ fields = @(@{ name = 'Status'; options = @('Backlog', 'Approved', 'In progress', 'Blocked', 'Done' | ForEach-Object { @{ name = $_ } }) }) } | ConvertTo-Json -Depth 5
-    }
-    'project item-list' {
-        $items = @($github.cards | ForEach-Object { @{ status = $_.status; content = @{ type = 'Issue'; number = $_.number; title = $_.title; body = $_.body; repository = "example/$shop"; url = (Url $_.number) } } })
-        @{ items = $items } | ConvertTo-Json -Depth 5
-    }
-    'project item-edit' {
-        $card = Card ([int]((Option '--url') -split '/')[-1])
-        $card.status = Option '--value'
-        $github.history += "#$($card.number) $($card.status)"
-        Save
-    }
     'issue view' {
         $card = Card ([int]$words[2])
         @{ number = $card.number; title = $card.title; body = $card.body; url = (Url $card.number); state = $card.state; labels = @($card.labels | ForEach-Object { @{ name = $_ } }) } | ConvertTo-Json -Depth 5
@@ -47,6 +34,28 @@ switch ("$($words[0]) $($words[1])") {
         Save
     }
     'api graphql' {
+        $query = $words | Where-Object { $_ -like 'query=*' }
+        # The variables of the question, such as "item=card-3".
+        $value = @{}
+        foreach ($word in $words) { if ($word -match '^(\w+)=(.*)$') { $value[$Matches[1]] = $Matches[2] } }
+        if ($query -match 'updateProjectV2ItemFieldValue') {
+            if ($value.project -ne 'board' -or $value.field -ne 'field') { [Console]::Error.WriteLine('Could not resolve to a node.'); exit 1 }
+            $card = Card ([int]($value.item -replace '^card-'))
+            $card.status = $value.option -replace '^option '
+            $github.history += "#$($card.number) $($card.status)"
+            Save
+            break
+        }
+        if ($query -match 'projectV2\(') {
+            $field = @{ id = 'field'; options = @('Backlog', 'Approved', 'In progress', 'Blocked', 'Done' | ForEach-Object { @{ id = "option $_"; name = $_ } }) }
+            $nodes = @($github.cards | ForEach-Object { @{ id = "card-$($_.number)"; fieldValueByName = @{ name = $_.status }; content = @{ type = 'Issue'; number = $_.number; title = $_.title; body = $_.body; state = $_.state; url = (Url $_.number); repository = @{ nameWithOwner = "example/$shop" } } } })
+            # A board can have more than one page. Here the first page holds one card.
+            # It also holds a note, which is not a card.
+            $note = @{ id = 'note'; fieldValueByName = $null; content = @{ type = 'DraftIssue' } }
+            @{ id = 'board'; field = $field; items = @{ nodes = @($nodes | Select-Object -First 1) + $note } } | ConvertTo-Json -Depth 8 -Compress
+            if ($nodes.Count -gt 1) { @{ id = 'board'; field = $field; items = @{ nodes = @($nodes | Select-Object -Skip 1) } } | ConvertTo-Json -Depth 8 -Compress }
+            break
+        }
         if ($github.priorityError) { [Console]::Error.WriteLine($github.priorityError); exit 1 }
         $github.cards | Where-Object { $null -ne $_.priority } | ForEach-Object { "$($_.number) $($_.priority)" }
     }

@@ -61,6 +61,12 @@ time. Delete `usage-limit-until.txt` in the folder with the runs to start again 
 GitHub allows a number of calls per hour and refuses short bursts. Builder then waits a minute
 and asks again, up to five times. Change `workflow.githubWaitSeconds` for another waiting time.
 
+GitHub gives every question a price and allows 5000 points per hour. The ready-made command
+`gh project item-list` costs about 100 points for every 100 cards, because it fetches every field.
+Builder asks for the board in one question of its own that costs 1 point per 100 cards. Use a
+question like it in your own scripts too (`Read-Board` in `run.ps1`): all programs that use your
+account share the 5000 points.
+
 ## What Builder changes in your own copy
 
 At every start it brings your main branch up to date and deletes the local branches of its

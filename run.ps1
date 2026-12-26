@@ -442,33 +442,59 @@ function Get-CardPriorities {
     return $priorities
 }
 
+# Reads the board: its status field and all cards with their status. GitHub counts how much
+# every question costs, and allows 5000 points an hour. "gh project item-list" costs about 100
+# points for every 100 cards, because it asks for every field. This question costs 1.
+function Read-Board {
+    $query = 'query($owner:String!,$number:Int!,$field:String!,$endCursor:String){repositoryOwner(login:$owner){...on ProjectV2Owner{projectV2(number:$number){id field(name:$field){...on ProjectV2SingleSelectField{id options{id name}}} items(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id fieldValueByName(name:$field){...on ProjectV2ItemFieldSingleSelectValue{name}} content{type:__typename ...on Issue{number title body url state repository{nameWithOwner}}}}}}}}}'
+    $result = Invoke-Gh -WorkingDirectory $repositoryRoot -Arguments @('api', 'graphql', '--paginate',
+        '-f', "query=$query", '-f', "owner=$($githubConfig.owner)", '-F', "number=$($githubConfig.number)", '-f', "field=$($githubConfig.statusField)",
+        '--jq', '.data.repositoryOwner.projectV2 | tojson')
+    try {
+        # One line for every page of 100 cards.
+        $pages = @($result.StdOut -split '\r?\n' | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+        if ($pages.Count -eq 0 -or $null -eq $pages[0]) { throw 'The board was not found.' }
+        return [pscustomobject]@{
+            Id = $pages[0].id
+            Field = $pages[0].field
+            Items = @(foreach ($page in $pages) { foreach ($node in $page.items.nodes) {
+                $content = $node.content
+                [pscustomobject]@{
+                    id = $node.id
+                    status = [string](Get-OptionalProperty -Object $node.fieldValueByName -Name 'name' -Default '')
+                    content = [pscustomobject]@{
+                        type = [string](Get-OptionalProperty -Object $content -Name 'type' -Default '')
+                        number = [int](Get-OptionalProperty -Object $content -Name 'number' -Default -1)
+                        title = [string](Get-OptionalProperty -Object $content -Name 'title' -Default '')
+                        body = [string](Get-OptionalProperty -Object $content -Name 'body' -Default '')
+                        url = [string](Get-OptionalProperty -Object $content -Name 'url' -Default '')
+                        state = [string](Get-OptionalProperty -Object $content -Name 'state' -Default '')
+                        repository = [string](Get-OptionalProperty -Object (Get-OptionalProperty -Object $content -Name 'repository') -Name 'nameWithOwner' -Default '')
+                    }
+                }
+            } })
+        }
+    } catch { throw "The GitHub Project could not be read: $($_.Exception.Message)" }
+}
+
 # All cards on the board, in the order in which they are to be done.
 function Get-ProjectItems {
-    $owner = [string](Get-OptionalProperty -Object $githubConfig -Name 'owner')
-    $projectNumber = [string](Get-OptionalProperty -Object $githubConfig -Name 'number')
-    $result = Invoke-Gh -WorkingDirectory $repositoryRoot -Arguments @('project', 'item-list', $projectNumber, '--owner', $owner, '--limit', '1000', '--format', 'json')
-    try {
-        $json = $result.StdOut | ConvertFrom-Json
-        # The Priority field on the card orders the queue. Lower runs first. A card
-        # without it may still have a "Priority: 40" line in its text.
-        $priorities = Get-CardPriorities
-        return @($json.items | Sort-Object -Stable -Property @{ Expression = {
-            $content = Get-OptionalProperty -Object $_ -Name 'content'
-            $number = [int](Get-OptionalProperty -Object $content -Name 'number' -Default -1)
-            if ($priorities.ContainsKey($number)) { return $priorities[$number] }
-            $body = [string](Get-OptionalProperty -Object $content -Name 'body' -Default '')
-            $match = [regex]::Match($body, '(?im)^Priority:[ \t]*(\d{1,6})')
-            if ($match.Success) { [int]$match.Groups[1].Value } else { 1000000 }
-        } })
-    } catch { throw "The GitHub Project could not be read: $($_.Exception.Message)" }
+    $items = (Read-Board).Items
+    # The Priority field on the card orders the queue. Lower runs first. A card
+    # without it may still have a "Priority: 40" line in its text.
+    $priorities = Get-CardPriorities
+    return @($items | Sort-Object -Stable -Property @{ Expression = {
+        if ($priorities.ContainsKey($_.content.number)) { return $priorities[$_.content.number] }
+        $match = [regex]::Match($_.content.body, '(?im)^Priority:[ \t]*(\d{1,6})')
+        if ($match.Success) { [int]$match.Groups[1].Value } else { 1000000 }
+    } })
 }
 
 # The status of a card on the board, such as Approved.
 function Get-ProjectQueueValue {
     param([Parameter(Mandatory)] $Item)
 
-    # gh project item-list lowercases custom field names in JSON.
-    return [string](Get-OptionalProperty -Object $Item -Name ([string]$githubConfig.statusField) -Default '')
+    return [string]$Item.status
 }
 
 # Finds a card on the board by its issue number. A board can hold cards of several
@@ -494,13 +520,15 @@ function Set-ProjectStatus {
         [Parameter(Mandatory)] [string] $Status
     )
 
-    $item = Find-ProjectItemForIssue -Number $Number
+    $board = Read-Board
+    $repository = '{0}/{1}' -f $repositoryConfig.owner, $repositoryConfig.name
+    $item = $board.Items | Where-Object { $_.content.number -eq $Number -and $_.content.repository -eq $repository } | Select-Object -First 1
     if ($null -eq $item) { throw "Issue #$Number is not present in the configured GitHub Project." }
-    $owner = [string](Get-OptionalProperty -Object $githubConfig -Name 'owner')
-    $projectNumber = [string](Get-OptionalProperty -Object $githubConfig -Name 'number')
-    $fieldName = [string](Get-OptionalProperty -Object $githubConfig -Name 'statusField' -Default 'Status')
-    $content = Get-OptionalProperty -Object $item -Name 'content'
-    [void](Invoke-Gh -WorkingDirectory $repositoryRoot -Arguments @('project', 'item-edit', $projectNumber, '--owner', $owner, '--url', [string]$content.url, '--field', $fieldName, '--value', $Status))
+    $option = $board.Field.options | Where-Object { $_.name -eq $Status } | Select-Object -First 1
+    if ($null -eq $option) { throw "GitHub Project status '$Status' is not an option in '$($githubConfig.statusField)'." }
+    $query = 'mutation($project:ID!,$item:ID!,$field:ID!,$option:String!){updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:{singleSelectOptionId:$option}}){projectV2Item{id}}}'
+    [void](Invoke-Gh -WorkingDirectory $repositoryRoot -Arguments @('api', 'graphql', '-f', "query=$query",
+        '-f', "project=$($board.Id)", '-f', "item=$($item.id)", '-f', "field=$($board.Field.id)", '-f', "option=$($option.id)"))
 }
 
 # Writes a comment on a card. The text goes through a file, so no character in it can be
@@ -1753,10 +1781,9 @@ function Invoke-Validation {
 
     # Is GitHub logged in, and does the board have the status names from the settings?
     [void](Invoke-Gh -WorkingDirectory $repositoryRoot -Arguments @('auth', 'status'))
-    $fieldResult = Invoke-Gh -WorkingDirectory $repositoryRoot -Arguments @('project', 'field-list', [string]$githubConfig.number, '--owner', [string]$githubConfig.owner, '--format', 'json')
-    $projectFields = $fieldResult.StdOut | ConvertFrom-Json
-    $statusDefinition = @($projectFields.fields | Where-Object { [string]$_.name -eq [string]$githubConfig.statusField }) | Select-Object -First 1
-    if ($null -eq $statusDefinition) { throw "GitHub Project does not have the configured status field '$($githubConfig.statusField)'." }
+    $board = Read-Board
+    $statusDefinition = $board.Field
+    if ($null -eq (Get-OptionalProperty -Object $statusDefinition -Name 'options')) { throw "GitHub Project does not have the configured status field '$($githubConfig.statusField)'." }
     $statusOptions = @($statusDefinition.options | ForEach-Object { [string]$_.name })
     foreach ($status in @($githubConfig.readyStatus, $githubConfig.workingStatus, $githubConfig.blockedStatus)) {
         if ($status -notin $statusOptions) { throw "GitHub Project status '$status' is not an option in '$($githubConfig.statusField)'." }
@@ -1767,7 +1794,7 @@ function Invoke-Validation {
     if ($ReleasePlanned -and ('Backlog' -notin $statusOptions -or 'Done' -notin $statusOptions)) {
         throw "Planned work requires 'Backlog' and 'Done' options in '$($githubConfig.statusField)'."
     }
-    $items = @(Get-ProjectItems)
+    $items = $board.Items
     Write-Output "Solution: $repositoryRoot"
     Write-Output "GitHub Project: $($githubConfig.owner)/$($githubConfig.number) ($($items.Count) items visible)"
     Write-Output "Codex: $((Invoke-ProcessCapture -FilePath 'codex' -Arguments @('--version') -WorkingDirectory $repositoryRoot).StdOut.Trim())"
@@ -1840,9 +1867,7 @@ function Release-NextPlannedIssue {
     })
     # A prerequisite counts only when its card is Done and its issue is closed.
     $done = @(foreach ($item in $items) {
-        if ((Get-ProjectQueueValue -Item $item) -ne 'Done') { continue }
-        $issue = Get-TaskIssue -Number $item.content.number
-        if ($issue.state -eq 'CLOSED') { $issue.number }
+        if ((Get-ProjectQueueValue -Item $item) -eq 'Done' -and $item.content.state -eq 'CLOSED') { $item.content.number }
     })
     foreach ($item in $items) {
         if ((Get-ProjectQueueValue -Item $item) -ne 'Backlog') { continue }
