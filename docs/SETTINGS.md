@@ -30,6 +30,7 @@ These values are for this computer. To use your own, write only the values that 
 | `workflow.freeContinuations` | How often running out of time does not count as an attempt. |
 | `workflow.cardsPerLaunch` | Cards per start with `-Once`. |
 | `workflow.cardsPerBundle` | How many cards with finished code may share one run. 1 means: every card has a run of its own. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md#bundles). |
+| `workflow.testedVersionHours` | For how many hours a passed test of exactly the same files counts, so that the first round of checks is skipped. 0 means: always check. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md#checks-that-are-not-repeated). |
 | `workflow.minutesNeededPerCard` | Another card is taken only when this much time is left. |
 | `workflow.speedCheckMinutes` | Time that must be left to measure the speed again. |
 | `workflow.implementerTimeoutSeconds` | Limit for one writing pass. |

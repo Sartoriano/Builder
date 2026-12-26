@@ -1045,10 +1045,13 @@ function Add-TestedVersion {
     Add-Content -LiteralPath (Join-Path $logRoot 'tested-versions.txt') -Value "$tree $([datetime]::UtcNow.ToString('o'))"
 }
 
-# Did exactly these files pass all checks in the last 24 hours? After a day the checks run
-# again, because the programs on the computer may have changed in the meantime.
+# Did exactly these files pass all checks in the last hours? The setting testedVersionHours says
+# how many; 0 means that the checks always run. A result gets old, because the programs on the
+# computer may have changed in the meantime.
 function Test-VersionTested {
     param([Parameter(Mandatory)] [string] $BaseSha)
+    $hours = Get-WorkflowNumber -Name 'testedVersionHours' -Default 0
+    if ($hours -le 0) { return $false }
     $path = Join-Path $logRoot 'tested-versions.txt'
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
     $tree = (Invoke-Git -WorkingDirectory $repositoryRoot -Arguments @('rev-parse', "$BaseSha^{tree}")).StdOut.Trim()
@@ -1056,7 +1059,7 @@ function Test-VersionTested {
         $known, $time = $line -split ' ', 2
         $when = [datetimeoffset]::MinValue
         if ($known -eq $tree -and [datetimeoffset]::TryParse($time, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$when) -and
-            $when -gt [datetimeoffset]::UtcNow.AddHours(-24)) { return $true }
+            $when -gt [datetimeoffset]::UtcNow.AddHours(-$hours)) { return $true }
     }
     return $false
 }
