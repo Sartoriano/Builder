@@ -101,7 +101,7 @@ function New-Scene {
     git -C $project remote add origin "git@test.invalid:example/$shop.git"
     $said = git -C $project push -q -u origin main 2>&1 | Out-String
     Assert ($LASTEXITCODE -eq 0) "The test project could not be made. $said"
-    [ordered]@{ cards = $Cards; comments = @(); pulls = @(); history = @(); priorityError = '' } | ConvertTo-Json -Depth 10 | Set-Content "$scene\github.json"
+    [ordered]@{ cards = $Cards; comments = @(); pulls = @(); history = @(); priorityError = ''; refusals = 0 } | ConvertTo-Json -Depth 10 | Set-Content "$scene\github.json"
     [ordered]@{ implementer = $Implementer; reviewer = $Reviewer; calls = @() } | ConvertTo-Json -Depth 10 | Set-Content "$scene\codex.json"
     return [pscustomobject]@{ Path = $scene; Builder = $builder; Project = $project; Remote = "$scene\remotes\example\$shop.git" }
 }
@@ -277,6 +277,18 @@ try {
         Edit-GitHub $scene { param($g) $g.priorityError = 'HTTP 502: Bad Gateway' }
         $log = Start-Builder $scene
         Assert ($log -match '502' -and @(Get-Calls $scene).Count -eq 0) 'Builder went on without the order of the cards.'
+    }
+    Test 'Builder asks again when GitHub gets too many calls' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good) -Workflow @{ githubWaitSeconds = 0 }
+        Edit-GitHub $scene { param($g) $g.refusals = 3 }
+        $log = Start-Builder $scene
+        Assert ((Get-GitHub $scene).cards[0].status -eq 'Done') "The card was not built.`n$log"
+    }
+    Test 'Builder gives up when GitHub keeps refusing' {
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good) -Workflow @{ githubWaitSeconds = 0 }
+        Edit-GitHub $scene { param($g) $g.refusals = 1000 }
+        $log = Start-Builder $scene
+        Assert ($log -match 'rate limit exceeded' -and @(Get-Calls $scene).Count -eq 0) 'Builder did not stop.'
     }
     Test 'planned cards wait for their prerequisites' {
         $text = "## Acceptance criteria`n`n- [ ] New.`n`n## Prerequisites`n`n- #{0}"

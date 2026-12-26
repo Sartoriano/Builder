@@ -11,6 +11,13 @@ $words = @($args | ForEach-Object { [string]$_ })
 function Option([string] $Name) { $at = [array]::IndexOf($words, $Name); if ($at -ge 0) { $words[$at + 1] } }
 # Writes the cards back, so that the next call sees the change.
 function Save { $github | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $path -Encoding utf8 }
+# GitHub refuses the next calls, as it does after too many of them.
+if ($github.refusals -gt 0) {
+    $github.refusals--
+    Save
+    [Console]::Error.WriteLine('GraphQL: API rate limit exceeded for user ID 1.')
+    exit 1
+}
 function Card([int] $Number) { $github.cards | Where-Object number -EQ $Number }
 function Url([int] $Number) { "https://github.com/example/$shop/issues/$Number" }
 
