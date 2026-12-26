@@ -107,6 +107,16 @@ times, both are measured a third time and the middle value counts.
 "speedCheck": { "milliseconds": 1.0, "prepare": [ { "command": "pwsh", "arguments": ["-File", "scripts/build.ps1"] } ] }
 ```
 
+With many views, measuring all of them again takes minutes. Give `viewsVariable` the name of an
+environment variable, and Builder sets it to the names of the views that it needs, separated by
+commas. Your picture command must then make only those. Builder asks for every view that may be
+slower, and three ordinary ones as a control. It still measures all views when many look slower,
+when most look faster, or when the average is above 90% of `maxAverageMilliseconds`.
+
+```json
+"speedCheck": { "milliseconds": 1.0, "viewsVariable": "PICTURE_VIEWS" }
+```
+
 `maxAverageMilliseconds` is a limit for the program as a whole. Many cards that each cost a
 little can make it slow. When the average of all views is over this limit, Builder sends back
 every change that adds cost, whatever the reviewer says.

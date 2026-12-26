@@ -339,6 +339,29 @@ try {
             Assert ($review -match "`"differenceMs`": $($case.Difference)") "The reviewer got other numbers.`n$review"
         }
     }
+    # Nine views: only "v1" gets slower. In the second case five of them do, so all are measured.
+    foreach ($case in @(
+        @{ Name = 'only the views in doubt and three others are measured again'; Slower = 1; Asked = 4; Differences = 4 }
+        @{ Name = 'all views are measured again when many look slower'; Slower = 5; Asked = 0; Differences = 9 }
+    )) {
+        Test $case.Name {
+            $pictures = "New-Item -ItemType Directory -Force out | Out-Null; Set-Content out/start.png x`n" +
+                "`$asked = @(`"`$env:BUILDER_TEST_VIEWS`" -split ',' | Where-Object { `$_ })`n" +
+                "Add-Content `"`$env:BUILDER_TEST_STATE\asked.txt`" `$asked.Count`n" +
+                "`$new = (Get-Content -Raw value.txt) -match 'new'`n" +
+                "@{ views = @(1..9 | Where-Object { `$asked.Count -eq 0 -or `"v`$_`" -in `$asked } | ForEach-Object { @{ name = `"v`$_`"; gpuMs = 10 + `$(if (`$new -and `$_ -le $($case.Slower)) { 3 } else { 0 }) } }) } | ConvertTo-Json -Depth 5 | Set-Content out/views.json`n"
+            $body = "## Goal`n`nChange the value.`n`n## Acceptance criteria`n`n- [ ] No view is more than 1 ms slower.`n`n## Visual check`n`n- start"
+            $scene = New-Scene -Cards @(New-Card 1 -Body $body) -Implementer @($good) -Files @{ 'pictures.ps1' = $pictures; '.gitignore' = "out/`n" } -Config @{
+                capture = @{ command = 'pwsh'; arguments = @('-NoProfile', '-File', 'pictures.ps1'); outputDirectory = 'out' }
+                speedCheck = @{ milliseconds = 1.0; viewsVariable = 'BUILDER_TEST_VIEWS'; prepare = @() }
+            }
+            $log = Start-Builder $scene
+            $asked = @(Get-Content "$($scene.Path)\asked.txt")
+            Assert (($asked -join ' ') -eq (@(0, 0) + @($case.Asked) * 5 -join ' ')) "The numbers of views asked for were $($asked -join ' ').`n$log"
+            $review = @(Get-Calls $scene | Where-Object role -eq 'reviewer')[0].prompt
+            Assert ([regex]::Matches($review, '"differenceMs"').Count -eq $case.Differences -and $review -match '"view": "v1",\s+"beforeMs": 10[.0]*,\s+"afterMs": 13[.0]*') "The reviewer got other numbers.`n$review"
+        }
+    }
     Test 'over the limit for the whole program, a change that adds cost is sent back' {
         $pictures = "`$file = `"`$env:BUILDER_TEST_STATE\times.json`"; `$times = @(Get-Content -Raw `$file | ConvertFrom-Json)`n" +
             "New-Item -ItemType Directory -Force out | Out-Null; Set-Content out/start.png x`n" +
