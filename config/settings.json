@@ -18,6 +18,7 @@
     "speedCheckMinutes": 10,
     "cardsPerLaunch": 3,
     "cardsPerBundle": 1,
+    "testedVersionHours": 0,
     "minutesNeededPerCard": 45,
     "implementerTimeoutSeconds": 1500,
     "gateTimeoutSeconds": 900

@@ -48,9 +48,10 @@ skips the implementer and starts with the checks.
 
 Before a card starts, Builder checks the main branch, so that a card is never blamed for an
 old mistake. After a merge, the main branch is usually exactly the version that Builder has
-just tested. Builder remembers the fingerprint of all files (the Git tree) of every version
+just tested. This is off at first: every card starts with a round of checks. Set
+`workflow.testedVersionHours` to 24, for example, to skip it. Builder remembers the fingerprint of all files (the Git tree) of every version
 that passed, in `tested-versions.txt` in the folder with the runs. It skips the first round of
-checks when the fingerprint is the same and not older than 24 hours. One changed file, by
+checks when the fingerprint is the same and not older than that. One changed file, by
 anybody, gives another fingerprint, and then all checks run.
 
 A project with pictures or a quick compile needs `speedCheck.prepare` in its `config.json` for
@@ -59,7 +60,7 @@ always checks.
 
 ## Bundles
 
-Testing often takes longer than writing. With `workflow.cardsPerBundle` set to 3, up to three
+Testing often takes longer than writing. Bundles are off at first. With `workflow.cardsPerBundle` set to 3, up to three
 cards share one round of checks, pictures and review, and one pull request that closes them all.
 
 - Only cards with [finished code](CARDS.md#the-fast-lane-finished-code) can share a run. The

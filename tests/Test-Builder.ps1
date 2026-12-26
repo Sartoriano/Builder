@@ -381,14 +381,14 @@ try {
         return New-Card $Number -Body $body -Status $Status
     }
     Test 'a version that has just passed is not tested again' {
-        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2)) -Implementer @($good, @{ files = @{ 'value.txt' = "newer`n" } }) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1 }
+        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2)) -Implementer @($good, @{ files = @{ 'value.txt' = "newer`n" } }) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1; testedVersionHours = 24 }
         [void](Start-Builder $scene)
         Assert ((Get-CheckCount $scene) -eq 2) "The first card needed $(Get-CheckCount $scene) test rounds."
         $log = Start-Builder $scene
         Assert ((Get-CheckCount $scene) -eq 3 -and (Get-Value $scene) -eq 'newer') "Both cards needed $(Get-CheckCount $scene) test rounds.`n$log"
     }
     Test 'a version with somebody else''s change is tested first' {
-        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2)) -Implementer @($good, @{ files = @{ 'other.txt' = "x`n" } }) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1 }
+        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2)) -Implementer @($good, @{ files = @{ 'other.txt' = "x`n" } }) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1; testedVersionHours = 24 }
         [void](Start-Builder $scene)
         git -C $scene.Project pull -q 2>&1 | Out-Null
         'bad' | Set-Content "$($scene.Project)\value.txt"
@@ -397,11 +397,16 @@ try {
         Assert ((Get-GitHub $scene).cards[1].status -eq 'Approved' -and @(Get-Calls $scene | Where-Object role -EQ 'implementer').Count -eq 1) "The broken version was not noticed.`n$log"
     }
     Test 'an old test result does not count' {
-        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2)) -Implementer @($good, @{ files = @{ 'value.txt' = "newer`n" } }) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1 }
+        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2)) -Implementer @($good, @{ files = @{ 'value.txt' = "newer`n" } }) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1; testedVersionHours = 24 }
         [void](Start-Builder $scene)
         $file = "$($scene.Builder)\runs\tested-versions.txt"
         Get-Content $file | ForEach-Object { "$(($_ -split ' ')[0]) $([datetime]::UtcNow.AddHours(-25).ToString('o'))" } | Set-Content "$file.new"; Move-Item -Force "$file.new" $file
         [void](Start-Builder $scene)
+        Assert ((Get-CheckCount $scene) -eq 4) "There were $(Get-CheckCount $scene) test rounds."
+    }
+    Test 'without the setting every card starts with the checks' {
+        $scene = New-Scene -Cards @((New-Card 1), (New-Card 2)) -Implementer @($good, @{ files = @{ 'value.txt' = "newer`n" } }) -Files @{ 'check.ps1' = $counting } -Workflow @{ cardsPerLaunch = 1 }
+        [void](Start-Builder $scene); [void](Start-Builder $scene)
         Assert ((Get-CheckCount $scene) -eq 4) "There were $(Get-CheckCount $scene) test rounds."
     }
     Test 'cards with finished code share one run' {
