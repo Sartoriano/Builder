@@ -1037,6 +1037,46 @@ function Get-BrokenBasePath {
     return Join-Path $logRoot "base-broken-$BaseSha.txt"
 }
 
+# Remembers that exactly these files passed all checks. A Git tree is the fingerprint of all
+# files in a commit, so two commits with the same tree have the same content.
+function Add-TestedVersion {
+    param([Parameter(Mandatory)] [string] $WorktreePath, [string] $Commit = 'HEAD')
+    $tree = (Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('rev-parse', "$Commit^{tree}")).StdOut.Trim()
+    Add-Content -LiteralPath (Join-Path $logRoot 'tested-versions.txt') -Value "$tree $([datetime]::UtcNow.ToString('o'))"
+}
+
+# Did exactly these files pass all checks in the last 24 hours? After a day the checks run
+# again, because the programs on the computer may have changed in the meantime.
+function Test-VersionTested {
+    param([Parameter(Mandatory)] [string] $BaseSha)
+    $path = Join-Path $logRoot 'tested-versions.txt'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+    $tree = (Invoke-Git -WorkingDirectory $repositoryRoot -Arguments @('rev-parse', "$BaseSha^{tree}")).StdOut.Trim()
+    foreach ($line in Get-Content -LiteralPath $path) {
+        $known, $time = $line -split ' ', 2
+        $when = [datetimeoffset]::MinValue
+        if ($known -eq $tree -and [datetimeoffset]::TryParse($time, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$when) -and
+            $when -gt [datetimeoffset]::UtcNow.AddHours(-24)) { return $true }
+    }
+    return $false
+}
+
+# Makes a new copy ready for pictures and quick compiles without running the checks. Returns
+# false when this project needs the checks for that, or when a step failed.
+function Initialize-TestedCopy {
+    param([Parameter(Mandatory)] [string] $WorktreePath)
+    $steps = Get-OptionalProperty -Object (Get-OptionalProperty -Object $config -Name 'speedCheck') -Name 'prepare'
+    if ($null -eq $steps) {
+        return $null -eq (Get-OptionalProperty -Object $config -Name 'capture') -and $null -eq (Get-OptionalProperty -Object $config -Name 'quickCompile')
+    }
+    foreach ($step in @($steps)) {
+        try { $result = Invoke-ProcessCapture -FilePath ([string]$step.command) -Arguments @($step.arguments | ForEach-Object { [string]$_ }) -WorkingDirectory $WorktreePath -TimeoutSeconds 300 }
+        catch { return $false }
+        if ($result.ExitCode -ne 0) { return $false }
+    }
+    return $true
+}
+
 # Did this base commit fail its own checks in the last 20 minutes? Then no card can succeed.
 function Test-BaseBroken {
     param([Parameter(Mandatory)] [string] $BaseSha)
@@ -1176,6 +1216,9 @@ function Get-EarlierWork {
             }
 
             if ($null -ne $work) { continue }
+            # A run that was cut off with a bundle still holds the code of all its cards.
+            if ((Test-Path -LiteralPath (Join-Path $directory.FullName 'bundle.json') -PathType Leaf) -and
+                -not (Test-Path -LiteralPath (Join-Path $directory.FullName 'bundle-split.json') -PathType Leaf)) { continue }
             $path = [string](Read-JsonFile -Path $worktreePath).Path
             if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
             [void](Invoke-Git -WorkingDirectory $path -Arguments @('add', '--intent-to-add', '--all'))
@@ -1261,6 +1304,116 @@ function Get-CardPatch {
     $section = [regex]::Match($Body.Replace("`r`n", "`n"), '(?ms)^##[ \t]+Finished code[ \t]*$(.*?)(?=^##[ \t]|\z)')
     $blocks = @([regex]::Matches($section.Groups[1].Value, '(?ms)^(`{3,})diff[ \t]*\n(.*?)^\1[ \t]*$') | ForEach-Object { $_.Groups[2].Value })
     return ($blocks -join '')
+}
+
+# ------------------------------------------------------------------------------
+# Bundles: several cards with finished code in one run
+# ------------------------------------------------------------------------------
+
+# Has this card been in a bundle that failed? Then it runs alone, until its text changes.
+function Test-MustRunAlone {
+    param([Parameter(Mandatory)] [int] $Number, [AllowEmptyString()] [string] $Body)
+    $wanted = Get-ComparableBody -Body $Body
+    foreach ($path in Get-ChildItem -Path (Join-Path $logRoot '*\bundle-split.json') -File -ErrorAction SilentlyContinue) {
+        foreach ($card in @((Read-JsonFile -Path $path.FullName).cards)) {
+            if ([int]$card.number -eq $Number -and (Get-ComparableBody -Body ([string]$card.body)) -ceq $wanted) { return $true }
+        }
+    }
+    return $false
+}
+
+# Puts one more patch on top of the work. Returns false and changes nothing when it does not
+# fit, or when the reviewer could no longer see the whole difference.
+function Add-PatchOnTop {
+    param([Parameter(Mandatory)] [string] $WorktreePath, [Parameter(Mandatory)] [string] $BaseSha, [Parameter(Mandatory)] [string] $PatchPath)
+
+    [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('add', '--all'))
+    $before = (Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('write-tree')).StdOut.Trim()
+    $applied = Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('apply', '--3way', '--whitespace=nowarn', $PatchPath) -AllowFailure
+    $fits = $applied.ExitCode -eq 0
+    if ($fits) {
+        $diff = (Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('diff', '--cached', '--no-ext-diff', '--unified=20', $BaseSha)).StdOut
+        $fits = [Text.Encoding]::UTF8.GetByteCount($diff) -le [int](Get-OptionalProperty -Object $contextConfig -Name 'maxDiffBytes' -Default 180000)
+    }
+    if (-not $fits) { [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('read-tree', '--reset', '-u', $before)) }
+    [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('reset', '--quiet'))
+    [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('add', '--intent-to-add', '--all'))
+    return $fits
+}
+
+# Looks for more cards with finished code that fit on top of the first one, and claims them.
+# They share its checks, pictures, review and pull request. Every card keeps its old status in
+# bundle.json, so that it can go back to its place when the bundle fails.
+function Add-BundleCards {
+    param(
+        [Parameter(Mandatory)] [int] $First,
+        [Parameter(Mandatory)] [string] $WorktreePath,
+        [Parameter(Mandatory)] [string] $BaseSha,
+        [Parameter(Mandatory)] [string] $RunDirectory,
+        [bool] $Pictures
+    )
+
+    $most = (Get-WorkflowNumber -Name 'cardsPerBundle' -Default 1) - 1
+    $cards = [System.Collections.Generic.List[object]]::new()
+    if ($most -lt 1) { return }
+    $repository = '{0}/{1}' -f $repositoryConfig.owner, $repositoryConfig.name
+    $items = @(Get-ProjectItems | Where-Object { $_.content.type -eq 'Issue' -and $_.content.repository -eq $repository })
+    $done = @($First) + @(foreach ($item in $items) {
+        if ((Get-ProjectQueueValue -Item $item) -eq 'Done' -and $item.content.state -eq 'CLOSED') { $item.content.number }
+    })
+    $ready = [string]$githubConfig.readyStatus
+    foreach ($item in $items) {
+        if ($cards.Count -ge $most) { break }
+        $status = Get-ProjectQueueValue -Item $item
+        if ($status -ne $ready -and -not ($ReleasePlanned -and $status -eq 'Backlog')) { continue }
+        $number = [int]$item.content.number
+        if ($number -eq $First -or -not (Get-CardPatch -Body ([string]$item.content.body))) { continue }
+        # Read the card once more: its text may have changed in the meantime.
+        $issue = Get-TaskIssue -Number $number
+        $body = [string]$issue.body
+        $patch = Get-CardPatch -Body $body
+        if (-not $patch -or $issue.state -ne 'OPEN' -or -not (Test-TaskIssueEligible -Body $body)) { continue }
+        if (@($issue.labels | Where-Object { $_.name -eq 'agent-planned' }).Count -eq 0) { continue }
+        if ($status -ne $ready -and -not (Test-PlannedPrerequisites -Body $body -Number $number -Done $done)) { continue }
+        # A card that needs pictures cannot join a run that takes none.
+        if (-not $Pictures -and $body -match '(?im)^##[ \t]+visual check') { continue }
+        # A card with a history needs a run of its own.
+        if ((Get-AttemptCount -Number $number -Body $body) -gt 0 -or (Test-MustRunAlone -Number $number -Body $body)) { continue }
+        $patchPath = Join-Path $RunDirectory "card-$number.patch"
+        Write-TextFile -Path $patchPath -Content $patch
+        if (-not (Add-PatchOnTop -WorktreePath $WorktreePath -BaseSha $BaseSha -PatchPath $patchPath)) { continue }
+        $cards.Add([pscustomobject]@{ number = $number; title = [string]$issue.title; body = $body; status = $status })
+        Write-JsonFile -Path (Join-Path $RunDirectory 'bundle.json') -Value ([ordered]@{ first = $First; cards = @($cards) })
+        Set-ProjectStatus -Number $number -Status ([string]$githubConfig.workingStatus)
+        $done += $number
+        Write-Host "Card #$number joins this run: $($issue.title)"
+    }
+    return $cards
+}
+
+# Puts the cards of a bundle back in the place they had.
+function Restore-BundleCards {
+    param([Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Cards)
+    foreach ($card in $Cards) { Set-ProjectStatus -Number ([int]$card.number) -Status ([string]$card.status) }
+}
+
+# A bundle failed: leaves only the code of the first card, and remembers that all its cards
+# must run alone from now on. Then a failure shows which card causes it.
+function Split-Bundle {
+    param(
+        [Parameter(Mandatory)] $FirstIssue,
+        [Parameter(Mandatory)] [object[]] $Cards,
+        [Parameter(Mandatory)] [string] $WorktreePath,
+        [Parameter(Mandatory)] [string] $BaseSha,
+        [Parameter(Mandatory)] [string] $RunDirectory
+    )
+    $all = @([ordered]@{ number = [int]$FirstIssue.number; body = [string]$FirstIssue.body }) + @($Cards | ForEach-Object { [ordered]@{ number = $_.number; body = $_.body } })
+    [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('reset', '--hard', '--quiet', $BaseSha))
+    [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('clean', '-d', '--force', '--quiet'))
+    if (-not (Restore-EarlierWork -WorktreePath $WorktreePath -BaseSha $BaseSha -PatchPath (Join-Path $RunDirectory 'card.patch'))) { throw 'The code of the first card could not be put back after the bundle failed.' }
+    Write-JsonFile -Path (Join-Path $RunDirectory 'bundle-split.json') -Value ([ordered]@{ cards = $all })
+    Restore-BundleCards -Cards $Cards
+    Write-Host "The bundle did not pass. Card #$($FirstIssue.number) goes on alone, and the other cards went back to their place."
 }
 
 # What the implementer hears at the start of a run: a clean start, or what an earlier attempt
@@ -1641,7 +1794,8 @@ function New-PullRequest {
         [Parameter(Mandatory)] [string] $RunDirectory,
         [Parameter(Mandatory)] $Manifest,
         [Parameter(Mandatory)] $Validation,
-        [Parameter(Mandatory)] $Review
+        [Parameter(Mandatory)] $Review,
+        [object[]] $Bundle = @()
     )
 
     Assert-NoSensitiveChangedPaths -WorktreePath $WorktreePath
@@ -1652,6 +1806,7 @@ function New-PullRequest {
     $staged = (Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('diff', '--cached', '--name-only')).StdOut.Trim()
     if ([string]::IsNullOrWhiteSpace($staged)) { throw 'No safe staged changes were found; refusing to create a pull request.' }
     $title = "$([string]$Manifest.issue.title) (#$Number)"
+    if ($Bundle.Count -gt 0) { $title = "Cards $((@($Number) + @($Bundle | ForEach-Object { $_.number }) | ForEach-Object { "#$_" }) -join ', '): $([string]$Manifest.issue.title) and more" }
     if ($title.Length -gt 72) { $title = $title.Substring(0, 72).Trim() }
     [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('commit', '-m', $title))
     [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('push', '--set-upstream', 'origin', $Branch))
@@ -1659,7 +1814,7 @@ function New-PullRequest {
     $owner = [string](Get-OptionalProperty -Object $repositoryConfig -Name 'owner')
     $repo = [string](Get-OptionalProperty -Object $repositoryConfig -Name 'name')
     $body = @"
-Closes #$Number
+$((@($Number) + @($Bundle | ForEach-Object { $_.number }) | ForEach-Object { "Closes #$_" }) -join "`n")
 
 ## Agent validation
 
@@ -1902,6 +2057,8 @@ function Invoke-Run {
     New-Item -ItemType Directory -Force -Path $runDirectory | Out-Null
     $worktree = $null
     $manifestContext = $null
+    # The other cards of this run, when it builds a bundle.
+    $bundle = @()
     $finalReview = $null
     $finalValidation = $null
     $script:ResolvedModel = $null
@@ -1927,7 +2084,14 @@ function Invoke-Run {
         # Prove the unmodified base is healthy before spending model time on it.
         $baselineDirectory = Join-Path $runDirectory 'baseline'
         New-Item -ItemType Directory -Force -Path $baselineDirectory | Out-Null
-        $baseline = Invoke-Gates -WorktreePath $worktree.Path -IterationDirectory $baselineDirectory
+        # The last run usually tested exactly this version just before it was merged.
+        $known = (Test-VersionTested -BaseSha $baseSha) -and (Initialize-TestedCopy -WorktreePath $worktree.Path)
+        $baseline = if ($known) {
+            Write-Host 'This version has passed all checks before. They are not repeated.'
+            $summary = [ordered]@{ allPassed = $true; testedBefore = $true; gates = @() }
+            Write-JsonFile -Path (Join-Path $baselineDirectory 'validation.json') -Value $summary
+            $summary
+        } else { Invoke-Gates -WorktreePath $worktree.Path -IterationDirectory $baselineDirectory }
         Reset-LineEndingNoise -WorktreePath $worktree.Path -BaseSha $baseSha
         if (-not $baseline.allPassed) {
             # One chance failure must not stop the whole queue. Keep its logs and try once more.
@@ -1943,6 +2107,7 @@ function Invoke-Run {
             Write-TextFile -Path (Get-BrokenBasePath -BaseSha $baseSha) -Content $baselineDirectory
             throw "The $(Get-BaseBranch) branch fails its own checks before any change. The queue is paused until the branch changes or 20 minutes pass. See $baselineDirectory."
         }
+        if (-not $known) { Add-TestedVersion -WorktreePath $worktree.Path -Commit $baseSha }
         $isVisual = [string]$Issue.body -match '(?im)^##[ \t]+visual check'
         if ($isVisual) { Write-Host 'Taking pictures before the change.' }
         $beforeImages = @(if ($isVisual) { Invoke-CaptureStep -WorktreePath $worktree.Path -Destination $baselineDirectory })
@@ -1972,6 +2137,9 @@ function Invoke-Run {
                 Write-Host 'The finished code of the card goes straight to the checks.'
                 $skipImplementer = $true
                 $skipReason = 'Checks and review of the finished code in the card, without an implementer.'
+                if ($attemptNumber -le 1 -and -not (Test-MustRunAlone -Number $number -Body ([string]$manifestContext.Data.issue.body))) {
+                    $bundle = @(Add-BundleCards -First $number -WorktreePath $worktree.Path -BaseSha $baseSha -RunDirectory $runDirectory -Pictures $isVisual)
+                }
             } else {
                 Write-Host 'The finished code of the card does not fit the project any more. The implementer puts it in.'
                 $nextFeedback += "`n`nThe code under `"## Finished code`" could not be applied by itself, because the files have changed since. Put it in by hand and adapt it to the present files."
@@ -2030,6 +2198,12 @@ function Invoke-Run {
                 Write-JsonFile -Path (Join-Path $passDirectory 'diff-snapshot.json') -Value $diffSnapshot
                 $hasChanges = -not [string]::IsNullOrWhiteSpace([string]$diffSnapshot.status)
                 if ($validation.allPassed -and $hasChanges) { break }
+                if ($bundle.Count -gt 0) {
+                    # This failure may belong to another card. Test the first card alone.
+                    Split-Bundle -FirstIssue $manifestContext.Data.issue -Cards $bundle -WorktreePath $worktree.Path -BaseSha $baseSha -RunDirectory $runDirectory
+                    $bundle = @(); $skipImplementer = $true; $maxRepairs++
+                    continue
+                }
                 $nextFeedback = if (-not $hasChanges) {
                     'You finished without changing any file. That is a failure. Start with step 1 of the card, edit the files it names, and complete every step. If one step is unclear, choose the simplest reading and continue.'
                 } else {
@@ -2068,12 +2242,17 @@ function Invoke-Run {
                 $imageNote += "`nRender cost per view after the change: " + (Get-Content -Raw -LiteralPath $statsPath)
                 $imageNote += "`n" + (Invoke-SpeedCheck -WorktreePath $worktree.Path -BaseSha $baseSha -BaselineDirectory $baselineDirectory -IterationDirectory $iterationDirectory -CardText ([string]$manifestContext.Data.issue.body))
             }
+            $taskBody = [string]$manifestContext.Data.issue.body
+            if ($bundle.Count -gt 0) {
+                $taskBody = "This change contains $($bundle.Count + 1) cards that were built together. Check the acceptance criteria of every card.`n`n# Card #${number}: $($manifestContext.Data.issue.title)`n`n$taskBody"
+                foreach ($card in $bundle) { $taskBody += "`n`n# Card #$($card.number): $($card.title)`n`n$($card.body)" }
+            }
             $reviewPrompt = New-Prompt -TemplateName 'reviewer.md' -Values @{
                 WORKTREE = $worktree.Path
                 ITERATION = $iteration
                 MAX_ITERATIONS = $maxIterations
-                TASK_TITLE = [string]$manifestContext.Data.issue.title
-                TASK_BODY = [string]$manifestContext.Data.issue.body
+                TASK_TITLE = (@([string]$manifestContext.Data.issue.title) + @($bundle | ForEach-Object { $_.title })) -join ' + '
+                TASK_BODY = $taskBody
                 SKILLS = $manifestContext.Context
                 GATES = ($validation | ConvertTo-Json -Depth 40)
                 IMAGES = $imageNote
@@ -2114,16 +2293,24 @@ function Invoke-Run {
             Write-JsonFile -Path (Join-Path $iterationDirectory 'decision.json') -Value $decision
             $finalReview = $review
             if ($decision.Approved) { break }
+            if ($bundle.Count -gt 0) {
+                # Keep this review apart: its findings may be about another card.
+                Move-Item -LiteralPath (Join-Path $iterationDirectory 'review.json') -Destination (Join-Path $iterationDirectory 'bundle-review.json')
+                Split-Bundle -FirstIssue $manifestContext.Data.issue -Cards $bundle -WorktreePath $worktree.Path -BaseSha $baseSha -RunDirectory $runDirectory
+                $bundle = @(); $skipImplementer = $true; $codeFromCard = $true; $maxIterations++
+                continue
+            }
             $nextFeedback = New-ReviewFeedback -Review $review
         }
 
         # The rounds are over: make a pull request, or give the card back.
         if ($null -ne $finalReview -and (Test-ReviewDecision -Review $finalReview -Validation $finalValidation).Approved) {
-            $prUrl = New-PullRequest -Number $number -WorktreePath $worktree.Path -Branch $worktree.Branch -RunDirectory $runDirectory -Manifest $manifestContext.Data -Validation $finalValidation -Review $finalReview
+            $prUrl = New-PullRequest -Number $number -WorktreePath $worktree.Path -Branch $worktree.Branch -RunDirectory $runDirectory -Manifest $manifestContext.Data -Validation $finalValidation -Review $finalReview -Bundle $bundle
             $final = [ordered]@{
                 status = 'passed'
                 runId = $runId
                 issue = $number
+                bundle = @($bundle | ForEach-Object { $_.number })
                 model = $script:ResolvedModel
                 reasoningEffort = [string](Get-OptionalProperty -Object $modelConfig -Name 'reasoningEffort')
                 iterations = $script:CompletedIterations
@@ -2144,14 +2331,15 @@ function Invoke-Run {
                     $integration = 'GitHub confirmed the verified pull request was merged.'
                     $final.status = 'merged'
                     Write-JsonFile -Path (Join-Path $runDirectory 'final.json') -Value $final
-                    Set-ProjectStatus -Number $number -Status 'Done'
+                    Add-TestedVersion -WorktreePath $worktree.Path
+                    foreach ($finished in @($number) + @($bundle | ForEach-Object { $_.number })) { Set-ProjectStatus -Number $finished -Status 'Done' }
                 } catch {
                     $integration = "Automatic integration needs attention. See the run's integration-error.log."
                     Write-TextFile -Path (Join-Path $runDirectory 'integration-error.log') -Content $_.Exception.ToString()
                     if ($final.status -ne 'merged') {
                         $final.status = 'merge_blocked'
                         Write-JsonFile -Path (Join-Path $runDirectory 'final.json') -Value $final
-                        try { Set-ProjectStatus -Number $number -Status ([string]$githubConfig.blockedStatus) } catch {
+                        try { foreach ($waiting in @($number) + @($bundle | ForEach-Object { $_.number })) { Set-ProjectStatus -Number $waiting -Status ([string]$githubConfig.blockedStatus) } } catch {
                             Write-TextFile -Path (Join-Path $runDirectory 'status-error.log') -Content $_.Exception.ToString()
                         }
                     }
@@ -2170,6 +2358,9 @@ function Invoke-Run {
                 "- Integration: $integration"
             ) -join [Environment]::NewLine
             try { Add-IssueComment -Number $number -Body $comment -RunDirectory $runDirectory } catch { Write-TextFile -Path (Join-Path $runDirectory 'comment-error.log') -Content $_.Exception.ToString() }
+            foreach ($card in $bundle) {
+                try { Add-IssueComment -Number $card.number -Body "$comment`n- Built together with card #$number. The pictures are there." -RunDirectory $runDirectory } catch { Write-TextFile -Path (Join-Path $runDirectory 'comment-error.log') -Content $_.Exception.ToString() }
+            }
             try { Add-PictureComment -Number $number -RunDirectory $runDirectory } catch { Write-TextFile -Path (Join-Path $runDirectory 'pictures-error.log') -Content $_.Exception.ToString() }
             if ($final.status -eq 'merged') {
                 # The work is on the base branch now, so its private copy can go.
@@ -2219,6 +2410,8 @@ function Invoke-Run {
         Write-TextFile -Path (Join-Path $runDirectory 'error.log') -Content $errorText
         Write-JsonFile -Path (Join-Path $runDirectory 'final.json') -Value ([ordered]@{ status = 'error'; runId = $runId; issue = $number; error = $errorText; worktree = $worktree; completedUtc = (Get-Date).ToUniversalTime().ToString('o') })
         $outcome = 'The card is Blocked.'
+        # The cards that joined this run are not to blame. They go back to their place.
+        try { Restore-BundleCards -Cards $bundle } catch { Write-TextFile -Path (Join-Path $runDirectory 'bundle-error.log') -Content $_.Exception.ToString() }
         try {
             if (Test-Path -LiteralPath (Join-Path $runDirectory 'usage-limit.log') -PathType Leaf) {
                 $outcome = 'The card went back to the queue. This attempt does not count.'
@@ -2268,6 +2461,15 @@ function Restore-OrphanedIssues {
         $issue = Get-TaskIssue -Number ([int]$content.number)
         if ([string]$issue.state -ne 'OPEN') { continue }
         if (@($issue.labels | Where-Object { $_.name -eq 'agent-planned' }).Count -eq 0) { continue }
+        # A card that had joined the run of another card goes back to its place.
+        $joined = Get-ChildItem -Path (Join-Path $logRoot '*\bundle.json') -File -ErrorAction SilentlyContinue | Sort-Object FullName -Descending |
+            Where-Object { -not (Test-Path -LiteralPath (Join-Path $_.DirectoryName 'final.json') -PathType Leaf) } |
+            ForEach-Object { (Read-JsonFile -Path $_.FullName).cards } | Where-Object { [int]$_.number -eq [int]$issue.number } | Select-Object -First 1
+        if ($null -ne $joined) {
+            Restore-BundleCards -Cards @($joined)
+            Write-Host "Issue #$($issue.number) went back to '$($joined.status)': the run that it had joined was interrupted."
+            continue
+        }
         $outcome = Set-RetryOrBlocked -Number ([int]$issue.number) -Body ([string]$issue.body)
         Write-Host "Issue #$($issue.number) was left running by an interrupted worker. $outcome"
     }
