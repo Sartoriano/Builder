@@ -2,6 +2,8 @@
 
 Builder turns cards on a GitHub board into tested pull requests, on your own Windows PC.
 
+**[Set up Builder](docs/SETUP.md)** · **[See a completed run](#see-it-work)**
+
 ```mermaid
 flowchart LR
     card["<b>1. Card</b><br/>Written by you<br/>or your assistant"] --> code["<b>2. Implementer</b><br/>An AI model<br/>writes the code"]
@@ -24,10 +26,17 @@ flowchart LR
     class blocked bad
 ```
 
-**See it work:** [Neon Pong](https://github.com/Sartoriano/Pong) is a small browser game that
-Builder works on. Look at [its board](https://github.com/users/Sartoriano/projects/7), a
-[finished card](https://github.com/Sartoriano/Pong/issues/1) and
-[the pull request](https://github.com/Sartoriano/Pong/pull/5) that came out of it.
+## See it work
+
+In [Neon Pong](https://github.com/Sartoriano/Pong), Builder took a card asking for new colours
+every five returns, ran six tests, passed a separate AI review, and merged the change as PR #5.
+
+![Animated recap of the Neon Pong run: Builder picks up card #1, six tests pass, the AI reviewer approves the change, and PR #5 merges.](docs/builder-demo.gif)
+
+[Read the original card](https://github.com/Sartoriano/Pong/issues/1) ·
+[See the merged code](https://github.com/Sartoriano/Pong/commit/de209014ad5c7a18b99d4b1000871ab91a47d683)
+
+## How it works
 
 A card says what should change. Builder makes a private copy of your project, lets an AI model write the
 code, runs your own checks, and asks a second AI call, if you like from another company, to review the result. Only work that
