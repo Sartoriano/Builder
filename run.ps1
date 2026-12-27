@@ -2126,11 +2126,13 @@ function Test-Draft {
 }
 
 # The files in the "## Files" list of a card. Texts and lists that nearly every card extends,
-# such as AGENTS.md, do not count: Git usually puts such changes together by itself.
+# such as AGENTS.md, do not count: Git usually puts such changes together by itself. The same goes
+# for a file with a note such as "(one line)", "(two lines)" or "(one property)" behind it.
 function Get-CardFiles {
     param([AllowEmptyString()] [string] $Body)
     $section = [regex]::Match($Body, '(?ims)^##[ \t]+files[ \t]*\r?\n(.*?)(?=^##[ \t]|\z)')
-    return @([regex]::Matches($section.Groups[1].Value, '[A-Za-z0-9_][A-Za-z0-9_./\\-]*\.[A-Za-z0-9]+') |
+    $list = $section.Groups[1].Value -replace '(?i)[A-Za-z0-9_./\\-]+[ \t]+\((one|two|three|a few) [a-z -]*(line|property|properties)[^)\r\n]*\)', ''
+    return @([regex]::Matches($list, '[A-Za-z0-9_][A-Za-z0-9_./\\-]*\.[A-Za-z0-9]+') |
         ForEach-Object { $_.Value.Replace('\', '/').ToLowerInvariant() } | Where-Object { $_ -notmatch '\.(md|json)$' } | Select-Object -Unique)
 }
 

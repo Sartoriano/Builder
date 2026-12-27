@@ -83,7 +83,8 @@ the next one in a private copy of its own. Checks, pictures, review and merge st
 
 - The next card must be ready to start and must have a `## Files` list. It may not share a code
   file with the card that is being built. Markdown and JSON files do not count, because nearly
-  every card adds a line to them.
+  every card adds a line to them. A file with a note such as `(one line)` behind it does not
+  count either.
 - The draft changes nothing on GitHub, and it is not an attempt. The next run of that card takes
   it over, puts it on top of the new main branch, and starts with the checks.
 - When both cards changed the same place, the implementer gets the files with the marks of Git.
