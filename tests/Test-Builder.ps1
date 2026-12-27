@@ -172,6 +172,46 @@ try {
         Assert ($github.pulls[0].state -eq 'OPEN') 'The pull request is not open.'
         Assert ((Get-Value $scene) -eq 'old') 'Master was changed.'
     }
+    # Card 1 has finished code, so the only one who writes is the draft of card 2.
+    $quickCard = { param([string] $Files = 'value.txt')
+        "## Files`n`n- $Files`n`n## Acceptance criteria`n`n- [ ] It works.`n`n## Finished code`n`n``````diff`ndiff --git a/value.txt b/value.txt`n--- a/value.txt`n+++ b/value.txt`n@@ -1 +1 @@`n-old`n+new`n```````n" }
+    $other = "## Files`n`n- other.txt`n`n## Acceptance criteria`n`n- [ ] It works."
+    Test 'the next card is written while this one is tested' {
+        $scene = New-Scene -Cards @((New-Card 1 -Body (& $quickCard)), (New-Card 2 -Body $other)) -Workflow @{ writeAhead = $true; cardsPerLaunch = 1; maxAttempts = 2 } -Implementer @(@{ files = @{ 'other.txt' = "two`n" } })
+        $log = Start-Builder $scene
+        $github = Get-GitHub $scene
+        Assert ($log -match 'Card #2 is written in the meantime') "No draft was started.`n$log"
+        Assert ($github.cards[0].status -eq 'Done') "Card 1 is '$($github.cards[0].status)'.`n$log"
+        Assert ($github.cards[1].status -eq 'Approved' -and @($github.pulls).Count -eq 1) 'The draft changed something on GitHub.'
+        $log = Start-Builder $scene
+        $github = Get-GitHub $scene
+        Assert ($github.cards[1].status -eq 'Done') "Card 2 is '$($github.cards[1].status)'.`n$log"
+        Assert ((Get-Value $scene) -eq 'new' -and (Get-Value $scene 'other.txt') -eq 'two') 'One of the two changes is not on main.'
+        Assert (@(Get-Calls $scene | Where-Object role -eq 'implementer').Count -eq 1) 'The card was written twice.'
+        Assert (@(Get-ChildItem "$($scene.Builder)\worktrees\*\*" -Directory).Count -eq 0) 'A private copy was left behind.'
+    }
+    Test 'cards that share a code file are not written at the same time' {
+        $scene = New-Scene -Cards @((New-Card 1 -Body (& $quickCard)), (New-Card 2 -Body $other.Replace('other.txt', 'value.txt'))) -Workflow @{ writeAhead = $true; cardsPerLaunch = 1 }
+        $log = Start-Builder $scene
+        Assert ($log -notmatch 'is written in the meantime') "A draft was started.`n$log"
+        Assert ((Get-GitHub $scene).cards[0].status -eq 'Done') "Card 1 did not pass.`n$log"
+    }
+    Test 'a draft that meets a change goes back to the implementer with the marks' {
+        $scene = New-Scene -Cards @((New-Card 1 -Body (& $quickCard)), (New-Card 2 -Body $other)) -Workflow @{ writeAhead = $true; cardsPerLaunch = 1 } -Implementer @(@{ files = @{ 'other.txt' = "two`n"; 'value.txt' = "mine`n" } }, @{ files = @{ 'value.txt' = "both`n" } })
+        [void](Start-Builder $scene)
+        $log = Start-Builder $scene
+        Assert ((Get-Value $scene) -eq 'both' -and (Get-Value $scene 'other.txt') -eq 'two') "The work was not put together.`n$log"
+        Assert (@(Get-Calls $scene | Where-Object role -eq 'implementer')[1].prompt -match 'conflict marks of Git.*value\.txt') 'The implementer did not hear about the conflict.'
+    }
+    Test 'a draft that fails its checks is repaired and is no attempt' {
+        $scene = New-Scene -Cards @((New-Card 1 -Body (& $quickCard '..value.txt')), (New-Card 2 -Body $other)) -Workflow @{ writeAhead = $true; cardsPerLaunch = 1; maxAttempts = 2 } -Model @{ preferred = 'normal'; escalated = 'strong' } -Files @{ 'check.ps1' = "if ((Test-Path other.txt) -and (Get-Content -Raw other.txt) -match 'bad') { 'VALUE_IS_BAD'; exit 1 }`n'fine'`n" } -Implementer @(@{ files = @{ 'other.txt' = "bad`n" } }, @{ files = @{ 'other.txt' = "two`n" } })
+        [void](Start-Builder $scene)
+        $log = Start-Builder $scene
+        $writers = @(Get-Calls $scene | Where-Object role -eq 'implementer')
+        Assert ((Get-Value $scene 'other.txt') -eq 'two') "The draft was not repaired.`n$log"
+        Assert ($writers.Count -eq 2 -and $writers[1].prompt -match 'VALUE_IS_BAD') 'The errors did not go back to the implementer.'
+        Assert ($writers[1].model -eq 'normal') 'The draft counted as an attempt.'
+    }
     Test 'errors of the checks go back to the implementer' {
         $scene = New-Scene -Cards @(New-Card 1) -Implementer @($bad, $good)
         [void](Start-Builder $scene)

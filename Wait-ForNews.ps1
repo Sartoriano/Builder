@@ -42,6 +42,8 @@ function Get-RunNews {
     # Builder may be writing the file at this moment. The next look reads it again.
     try { $final = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } catch { return }
     if (-not $final) { return }
+    # A draft is not a result. The run that tests it brings the news.
+    if ($final.status -eq 'draft') { return }
     # "passed" becomes "merged" a moment later when Builder merges by itself.
     if ($final.status -eq 'passed' -and (Get-Item -LiteralPath $path).LastWriteTime -gt (Get-Date).AddMinutes(-10)) { return }
     $detail = switch ($final.status) {

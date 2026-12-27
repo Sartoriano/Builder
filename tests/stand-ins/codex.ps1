@@ -13,12 +13,16 @@ $prompt = $reader.ReadToEnd()
 # Only the reviewer runs read-only, so that tells the two apart.
 $role = if ((Option '--sandbox') -eq 'read-only') { 'reviewer' } else { 'implementer' }
 $path = Join-Path $state 'codex.json'
+# A draft and the card beside it may call at the same moment.
+$lock = [System.Threading.Mutex]::new($false, "Local\builder-test-$(Split-Path -Leaf $state)")
+try { [void]$lock.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
 $plan = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
 $plan.calls += @{ role = $role; model = (Option '--model'); prompt = $prompt }
 # Take the next step from the list for this role.
 $step = @($plan.$role)[0]
 $plan.$role = @($plan.$role | Select-Object -Skip 1)
 $plan | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $path -Encoding utf8
+$lock.ReleaseMutex()
 
 if ($null -ne $step -and $step.PSObject.Properties['limit']) {
     '{"type":"error","message":"You''ve hit your usage limit. Please try again at 11:59 PM."}'

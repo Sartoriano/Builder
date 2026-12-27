@@ -55,7 +55,10 @@ param(
     [switch] $Once,
     [switch] $CheckOnly,
     [switch] $AutoMerge,
-    [switch] $ReleasePlanned
+    [switch] $ReleasePlanned,
+    # Builder starts itself with these two, to write the next card while it tests this one.
+    [int] $DraftCard = 0,
+    [string] $DraftBase = ''
 )
 
 Set-StrictMode -Version Latest
@@ -1192,6 +1195,8 @@ function Get-AttemptCount {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
         # A run that stopped on the Codex usage limit says nothing about the card.
         if (Test-Path -LiteralPath (Join-Path $directory.FullName 'usage-limit.log') -PathType Leaf) { continue }
+        # A draft is only the first writing pass. The attempt starts with the run that tests it.
+        if (Test-Path -LiteralPath (Join-Path $directory.FullName 'draft.json') -PathType Leaf) { continue }
         # A run that stopped because the base branch failed its own checks never
         # started an implementer, so it says nothing about the card either.
         $errorPath = Join-Path $directory.FullName 'error.log'
@@ -1322,14 +1327,26 @@ function New-ReviewFeedback {
 
 # Puts the edits of an earlier run on top of the current base. Returns false and
 # leaves a clean copy when they no longer fit.
+# With -KeepConflicts, up to three files that both sides changed stay as they are, with the marks
+# of Git in them. Their names are in $script:ConflictFiles, for the implementer.
 function Restore-EarlierWork {
-    param([Parameter(Mandatory)] [string] $WorktreePath, [Parameter(Mandatory)] [string] $BaseSha, [Parameter(Mandatory)] [string] $PatchPath)
+    param([Parameter(Mandatory)] [string] $WorktreePath, [Parameter(Mandatory)] [string] $BaseSha, [Parameter(Mandatory)] [string] $PatchPath, [switch] $KeepConflicts)
 
+    $script:ConflictFiles = @()
     $applied = Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('apply', '--3way', '--whitespace=nowarn', $PatchPath) -AllowFailure
     if ($applied.ExitCode -eq 0) {
         [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('reset', '--quiet'))
         [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('add', '--intent-to-add', '--all'))
         return $true
+    }
+    if ($KeepConflicts) {
+        $both = @((Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('diff', '--name-only', '--diff-filter=U')).StdOut -split '\r?\n' | Where-Object { $_ })
+        if ($both.Count -in 1..3) {
+            $script:ConflictFiles = $both
+            [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('reset', '--quiet'))
+            [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('add', '--intent-to-add', '--all'))
+            return $true
+        }
     }
     [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('reset', '--hard', '--quiet', $BaseSha))
     [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('clean', '-d', '--force', '--quiet'))
@@ -1771,6 +1788,22 @@ function New-Prompt {
     return $prompt
 }
 
+# The prompt for one writing pass.
+function New-ImplementerPrompt {
+    param([string] $WorktreePath, $Manifest, [int] $Iteration, [int] $MaxIterations, [string] $Feedback, [string] $QuickCompile)
+    return New-Prompt -TemplateName 'implementer.md' -Values @{
+        WORKTREE = $WorktreePath
+        ITERATION = $Iteration
+        MAX_ITERATIONS = $MaxIterations
+        TASK_TITLE = [string]$Manifest.Data.issue.title
+        TASK_BODY = [string]$Manifest.Data.issue.body
+        SKILLS = $Manifest.Context
+        FEEDBACK = $Feedback
+        PROJECT_RULES = (@(Get-OptionalProperty -Object $config -Name 'implementerRules' -Default @() | ForEach-Object { "- $_" }) -join "`n")
+        COMPILE = if ($QuickCompile) { "Command: $QuickCompile" } else { 'There is no compile command for this project.' }
+    }
+}
+
 # Records a model call: which model, when, the prompt and the answer.
 function Write-CodexRecord {
     param(
@@ -2083,6 +2116,160 @@ function Release-NextPlannedIssue {
 }
 
 # ------------------------------------------------------------------------------
+# Drafts: writing the next card while this one is tested
+# ------------------------------------------------------------------------------
+
+# Was this run only a draft?
+function Test-Draft {
+    param([AllowEmptyString()] [string] $RunId)
+    return $RunId -and (Test-Path -LiteralPath (Join-Path $logRoot "$RunId\draft.json") -PathType Leaf)
+}
+
+# The files in the "## Files" list of a card. Texts and lists that nearly every card extends,
+# such as AGENTS.md, do not count: Git usually puts such changes together by itself.
+function Get-CardFiles {
+    param([AllowEmptyString()] [string] $Body)
+    $section = [regex]::Match($Body, '(?ims)^##[ \t]+files[ \t]*\r?\n(.*?)(?=^##[ \t]|\z)')
+    return @([regex]::Matches($section.Groups[1].Value, '[A-Za-z0-9_][A-Za-z0-9_./\\-]*\.[A-Za-z0-9]+') |
+        ForEach-Object { $_.Value.Replace('\', '/').ToLowerInvariant() } | Where-Object { $_ -notmatch '\.(md|json)$' } | Select-Object -Unique)
+}
+
+# Is there any run of this card with its present text?
+function Test-HasRun {
+    param([Parameter(Mandatory)] [int] $Number, [AllowEmptyString()] [string] $Body)
+    $wanted = Get-ComparableBody -Body $Body
+    foreach ($path in Get-ChildItem -Path (Join-Path $logRoot '*\manifest.json') -File -ErrorAction SilentlyContinue) {
+        try {
+            $issue = (Read-JsonFile -Path $path.FullName).issue
+            if ([int]$issue.number -eq $Number -and (Get-ComparableBody -Body ([string]$issue.body)) -ceq $wanted) { return $true }
+        } catch { continue }
+    }
+    return $false
+}
+
+# The next card that can be written beside this one, or 0. It must be ready to start, name its
+# files, and share no code file with this card. Only the first three cards in the queue are
+# looked at: a draft that waits long no longer fits the project.
+function Get-DraftCandidate {
+    param([Parameter(Mandatory)] $Beside)
+
+    $taken = @(Get-CardFiles -Body ([string]$Beside.body))
+    if ($taken.Count -eq 0) { return 0 }
+    $repository = '{0}/{1}' -f $repositoryConfig.owner, $repositoryConfig.name
+    $items = @(Get-ProjectItems | Where-Object {
+        $content = Get-OptionalProperty -Object $_ -Name 'content'
+        $null -ne $content -and $content.type -eq 'Issue' -and $content.repository -eq $repository
+    })
+    $done = @(foreach ($item in $items) {
+        if ((Get-ProjectQueueValue -Item $item) -eq 'Done' -and $item.content.state -eq 'CLOSED') { $item.content.number }
+    })
+    $ready = [string]$githubConfig.readyStatus
+    $looked = 0
+    # Builder takes approved cards before planned ones, so the same order counts here.
+    foreach ($status in @($ready) + @(if ($ReleasePlanned) { 'Backlog' })) {
+        foreach ($item in $items) {
+            if ((Get-ProjectQueueValue -Item $item) -ne $status) { continue }
+            $number = [int]$item.content.number
+            if ($number -eq [int]$Beside.number) { continue }
+            if ($status -ne $ready -and -not (Test-PlannedPrerequisites -Body $item.content.body -Number $number -Done $done)) { continue }
+            $issue = Get-TaskIssue -Number $number
+            $body = [string]$issue.body
+            if ($issue.state -ne 'OPEN' -or -not (Test-TaskIssueEligible -Body $body)) { continue }
+            if ($status -ne $ready -and @($issue.labels | Where-Object { $_.name -eq 'agent-planned' }).Count -eq 0) { continue }
+            $looked++
+            $files = @(Get-CardFiles -Body $body)
+            $free = $files.Count -gt 0 -and @($files | Where-Object { $_ -in $taken }).Count -eq 0
+            # Finished code needs no writing, and a card with a run continues from that.
+            if ($free -and -not (Get-CardPatch -Body $body) -and -not (Test-HasRun -Number $number -Body $body)) { return $number }
+            if ($looked -ge 3) { return 0 }
+        }
+    }
+    return 0
+}
+
+# Starts the draft of the next card in a process of its own, or returns $null. A problem here
+# never stops the card that is being built.
+function Start-Draft {
+    param([Parameter(Mandatory)] $Beside, [Parameter(Mandatory)] [string] $BaseSha)
+
+    if (-not [bool](Get-OptionalProperty -Object $workflowConfig -Name 'writeAhead' -Default $false)) { return $null }
+    try {
+        $number = Get-DraftCandidate -Beside $Beside
+        if ($number -eq 0) { return $null }
+        New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
+        $quote = { param($Text) '"' + $Text.TrimEnd('\') + '"' }
+        $arguments = @('-NoProfile', '-NonInteractive', '-File', (& $quote $PSCommandPath), '-ProjectRoot', (& $quote $repositoryRoot), '-DraftCard', $number, '-DraftBase', $BaseSha)
+        if ($DataFolder) { $arguments += @('-DataFolder', (& $quote $dataRoot)) }
+        $process = Start-Process -FilePath 'pwsh' -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logRoot 'draft.log') -RedirectStandardError (Join-Path $logRoot 'draft-errors.log')
+        [void]$process.Handle
+        # The checks and the measurements of the first card go first. The model's own programs inherit this.
+        try { $process.PriorityClass = 'BelowNormal' } catch { }
+        Write-Host "Card #$number is written in the meantime. Its own checks come later."
+        return $process
+    } catch {
+        Write-Warning "No draft was started: $(Get-ShortText -Text $_.Exception.Message -MaxChars 500)"
+        return $null
+    }
+}
+
+# Waits until the draft is ready, so that no program is left behind when Builder stops.
+function Wait-Draft {
+    param([AllowNull()] $Process)
+    if ($null -eq $Process) { return }
+    try {
+        if (-not $Process.HasExited) { Write-Host 'Waiting for the draft of the next card.' }
+        $limit = (Get-WorkflowNumber -Name 'implementerTimeoutSeconds' -Default 1200) + 900
+        if (-not $Process.WaitForExit($limit * 1000)) { $Process.Kill($true); Write-Warning 'The draft of the next card took too long and was stopped.' }
+    } finally { $Process.Dispose() }
+}
+
+# Writes the first version of a card and stops: no checks, no review, no change on GitHub. The
+# next run of the card finds it as earlier work and starts with the checks.
+function Invoke-Draft {
+    param([Parameter(Mandatory)] [int] $Number, [Parameter(Mandatory)] [string] $BaseSha)
+
+    $runId = New-RunId
+    $runDirectory = Join-Path $logRoot $runId
+    New-Item -ItemType Directory -Force -Path $runDirectory | Out-Null
+    Write-JsonFile -Path (Join-Path $runDirectory 'draft.json') -Value ([ordered]@{ issue = $Number })
+    $final = [ordered]@{ status = 'draft'; runId = $runId; issue = $Number; error = '' }
+    try {
+        $issue = Get-TaskIssue -Number $Number
+        $worktree = New-Worktree -RunId $runId -Title ([string]$issue.title) -BaseSha $BaseSha
+        Write-JsonFile -Path (Join-Path $runDirectory 'worktree.json') -Value $worktree
+        $script:config = Read-JsonFile -Path (Join-Path $worktree.Path '.builder\config.json')
+        $script:contextConfig = Get-OptionalProperty -Object $script:config -Name 'context'
+        $manifest = New-TaskManifest -RunId $runId -RunDirectory $runDirectory -Number $Number -WorktreePath $worktree.Path -BaseSha $BaseSha
+        $script:CardModel = Get-CardModel -Body ([string]$manifest.Data.issue.body)
+        # Without this step there is no compile command, but the model can still write.
+        $quickCompile = if (Initialize-TestedCopy -WorktreePath $worktree.Path) { New-QuickCompile -WorktreePath $worktree.Path } else { '' }
+        Reset-LineEndingNoise -WorktreePath $worktree.Path -BaseSha $BaseSha
+
+        $folder = Join-Path $runDirectory 'draft'
+        New-Item -ItemType Directory -Force -Path $folder | Out-Null
+        $prompt = New-ImplementerPrompt -WorktreePath $worktree.Path -Manifest $manifest -Iteration 1 -MaxIterations (Get-WorkflowNumber -Name 'maxIterations' -Default 3) -Feedback (New-FirstFeedback -Work $null -Applied $false) -QuickCompile $quickCompile
+        $promptPath = Join-Path $folder 'implementer-prompt.md'
+        Write-TextFile -Path $promptPath -Content $prompt
+        $work = [ordered]@{ RunId = $runId; ReadyForReview = $false; Feedback = 'The first pass was cut off while it was working. Finish every step of the card.'; Findings = '' }
+        # Get-NextStep reads this file, also when the pass is cut off.
+        Write-JsonFile -Path (Join-Path $runDirectory 'earlier-work.json') -Value $work
+        $answer = Invoke-Codex -Role 'implementer' -Prompt $prompt -WorktreePath $worktree.Path -RunDirectory $runDirectory -IterationDirectory $folder -SchemaPath (Join-Path $orchestratorRoot 'schemas\implementer.schema.json') -Sandbox 'workspace-write' -TimeoutSeconds (Get-WorkflowNumber -Name 'implementerTimeoutSeconds' -Default 1200)
+        Write-CodexRecord -Response $answer -Path (Join-Path $folder 'implementation.json') -PromptPath $promptPath
+        [void](Reset-ProtectedPaths -WorktreePath $worktree.Path -BaseSha $BaseSha)
+        Reset-LineEndingNoise -WorktreePath $worktree.Path -BaseSha $BaseSha
+        $work.ReadyForReview = $true; $work.Feedback = ''
+        Write-JsonFile -Path (Join-Path $runDirectory 'earlier-work.json') -Value $work
+        Write-Host "The draft of card #$Number is ready: $runDirectory"
+    } catch {
+        $final.error = $_.Exception.Message
+        Write-TextFile -Path (Join-Path $runDirectory 'error.log') -Content $_.Exception.ToString()
+        Write-Host "The draft of card #$Number stopped: $(Get-ShortText -Text $_.Exception.Message -MaxChars 500)"
+    }
+    $final.completedUtc = (Get-Date).ToUniversalTime().ToString('o')
+    Write-JsonFile -Path (Join-Path $runDirectory 'final.json') -Value $final
+}
+
+# ------------------------------------------------------------------------------
 # One card from start to end
 # ------------------------------------------------------------------------------
 
@@ -2157,14 +2344,19 @@ function Invoke-Run {
         $maxRepairs = Get-WorkflowNumber -Name 'maxRepairs' -Default 3
         $patchPath = Join-Path $runDirectory 'earlier-work.patch'
         $earlierWork = Get-EarlierWork -Number $number -Body ([string]$manifestContext.Data.issue.body) -RunId $runId -PatchPath $patchPath
-        $carried = $null -ne $earlierWork -and $earlierWork.RunId -and (Restore-EarlierWork -WorktreePath $worktree.Path -BaseSha $baseSha -PatchPath $patchPath)
+        $carried = $null -ne $earlierWork -and $earlierWork.RunId -and (Restore-EarlierWork -WorktreePath $worktree.Path -BaseSha $baseSha -PatchPath $patchPath -KeepConflicts:(Test-Draft -RunId $earlierWork.RunId))
         if ($carried) {
             Write-JsonFile -Path (Join-Path $runDirectory 'earlier-work.json') -Value $earlierWork
             Write-Host "Continuing from the work of run $($earlierWork.RunId)."
+            if ($script:ConflictFiles.Count -gt 0) {
+                $earlierWork.ReadyForReview = $false
+                $earlierWork.Feedback = "The base branch changed in the meantime. These files have conflict marks of Git (<<<<<<<, =======, >>>>>>>): $($script:ConflictFiles -join ', '). Keep what both sides want and remove all marks. `n$($earlierWork.Feedback)"
+            }
         }
         $nextFeedback = New-FirstFeedback -Work $earlierWork -Applied ([bool]$carried)
         # Work that passed the checks but was never reviewed needs no new pass first.
         $skipImplementer = [bool]($carried -and $earlierWork.ReadyForReview)
+        $script:ConflictFiles = @()
         $skipReason = if ($skipImplementer) { "Checks and review of the work of run $($earlierWork.RunId), without a new pass." }
         # The fast lane: code that is finished in the card goes straight to the checks.
         $codeFromCard = $false
@@ -2202,17 +2394,7 @@ function Invoke-Run {
                     Write-TextFile -Path (Join-Path $passDirectory 'continued.log') -Content $skipReason
                 } else {
                 $codeFromCard = $false
-                $implementerPrompt = New-Prompt -TemplateName 'implementer.md' -Values @{
-                    WORKTREE = $worktree.Path
-                    ITERATION = $iteration
-                    MAX_ITERATIONS = $maxIterations
-                    TASK_TITLE = [string]$manifestContext.Data.issue.title
-                    TASK_BODY = [string]$manifestContext.Data.issue.body
-                    SKILLS = $manifestContext.Context
-                    FEEDBACK = $nextFeedback
-                    PROJECT_RULES = (@(Get-OptionalProperty -Object $config -Name 'implementerRules' -Default @() | ForEach-Object { "- $_" }) -join "`n")
-                    COMPILE = if ($quickCompile) { "Command: $quickCompile" } else { 'There is no compile command for this project.' }
-                }
+                $implementerPrompt = New-ImplementerPrompt -WorktreePath $worktree.Path -Manifest $manifestContext -Iteration $iteration -MaxIterations $maxIterations -Feedback $nextFeedback -QuickCompile $quickCompile
                 $implementerPromptPath = Join-Path $passDirectory 'implementer-prompt.md'
                 Write-TextFile -Path $implementerPromptPath -Content $implementerPrompt
                 try {
@@ -2403,7 +2585,11 @@ function Invoke-Run {
             }
             try { Add-PictureComment -Number $number -RunDirectory $runDirectory } catch { Write-TextFile -Path (Join-Path $runDirectory 'pictures-error.log') -Content $_.Exception.ToString() }
             if ($final.status -eq 'merged') {
-                # The work is on the base branch now, so its private copy can go.
+                # The work is on the base branch now, so its private copy can go, and that of its draft.
+                if ($carried -and (Test-Draft -RunId $earlierWork.RunId)) {
+                    $draftCopy = [string](Read-JsonFile -Path (Join-Path $logRoot "$($earlierWork.RunId)\worktree.json")).Path
+                    [void](Invoke-Git -WorkingDirectory $repositoryRoot -Arguments @('worktree', 'remove', '--force', $draftCopy) -AllowFailure)
+                }
                 [void](Invoke-Git -WorkingDirectory $repositoryRoot -Arguments @('worktree', 'remove', '--force', $worktree.Path) -AllowFailure)
             }
             Write-Host "Issue #$number passed: $prUrl. $integration"
@@ -2551,7 +2737,8 @@ function Invoke-QueueWorker {
             }
             try {
                 # No card can pass while the base branch itself is broken.
-                if (Test-BaseBroken -BaseSha (Get-BaseSha)) {
+                $baseSha = Get-BaseSha
+                if (Test-BaseBroken -BaseSha $baseSha) {
                     Write-Warning "The $(Get-BaseBranch) branch recently failed its own checks twice. No card will be claimed until it changes or 20 minutes have passed."
                     if ($Once) { return }
                     Start-Sleep -Seconds $pollSeconds
@@ -2574,7 +2761,8 @@ function Invoke-QueueWorker {
                 }
                 Set-ProjectStatus -Number ([int]$issue.number) -Status ([string]$githubConfig.workingStatus)
                 Write-Host "Claimed issue #$($issue.number): $($issue.title)"
-                Invoke-Run -Issue $issue
+                $draft = Start-Draft -Beside $issue -BaseSha $baseSha
+                try { Invoke-Run -Issue $issue } finally { Wait-Draft -Process $draft }
                 $processed++
             } catch {
                 Write-Warning "Queue check failed: $($_.Exception.Message)"
@@ -2594,6 +2782,7 @@ function Invoke-QueueWorker {
 # Start
 # ------------------------------------------------------------------------------
 
+if ($DraftCard -gt 0) { Invoke-Draft -Number $DraftCard -BaseSha $DraftBase; return }
 Invoke-Validation
 if ($CheckOnly) { Write-Host 'Builder setup check passed.'; return }
 Invoke-QueueWorker
