@@ -2150,13 +2150,16 @@ function Test-HasRun {
 }
 
 # The next card that can be written beside this one, or 0. It must be ready to start, name its
-# files, and share no code file with this card. Only the first three cards in the queue are
-# looked at: a draft that waits long no longer fits the project.
+# files, and share no code file with this card or with the other cards that are being written.
+# Only the first cards in the queue are looked at, three for the first draft and two more for each
+# further one: a draft that waits long no longer fits the project.
 function Get-DraftCandidate {
-    param([Parameter(Mandatory)] $Beside)
+    param([Parameter(Mandatory)] $Beside, [AllowEmptyCollection()] [int[]] $Writing = @())
 
     $taken = @(Get-CardFiles -Body ([string]$Beside.body))
     if ($taken.Count -eq 0) { return 0 }
+    foreach ($other in $Writing) { $taken += @(Get-CardFiles -Body ([string](Get-TaskIssue -Number $other).body)) }
+    $most = 3 + 2 * $Writing.Count
     $repository = '{0}/{1}' -f $repositoryConfig.owner, $repositoryConfig.name
     $items = @(Get-ProjectItems | Where-Object {
         $content = Get-OptionalProperty -Object $_ -Name 'content'
@@ -2173,6 +2176,7 @@ function Get-DraftCandidate {
             if ((Get-ProjectQueueValue -Item $item) -ne $status) { continue }
             $number = [int]$item.content.number
             if ($number -eq [int]$Beside.number) { continue }
+            if ($number -in $Writing) { $looked++; continue }
             if ($status -ne $ready -and -not (Test-PlannedPrerequisites -Body $item.content.body -Number $number -Done $done)) { continue }
             $issue = Get-TaskIssue -Number $number
             $body = [string]$issue.body
@@ -2183,31 +2187,46 @@ function Get-DraftCandidate {
             $free = $files.Count -gt 0 -and @($files | Where-Object { $_ -in $taken }).Count -eq 0
             # Finished code needs no writing, and a card with a run continues from that.
             if ($free -and -not (Get-CardPatch -Body $body) -and -not (Test-HasRun -Number $number -Body $body)) { return $number }
-            if ($looked -ge 3) { return 0 }
+            if ($looked -ge $most) { return 0 }
         }
     }
     return 0
 }
 
-# Starts the draft of the next card in a process of its own, or returns $null. A problem here
-# never stops the card that is being built.
-function Start-Draft {
+# Starts the drafts of the next cards, as many as workflow.draftsAtOnce says. Returns their processes.
+function Start-Drafts {
     param([Parameter(Mandatory)] $Beside, [Parameter(Mandatory)] [string] $BaseSha)
 
-    if (-not [bool](Get-OptionalProperty -Object $workflowConfig -Name 'writeAhead' -Default $false)) { return $null }
+    if (-not [bool](Get-OptionalProperty -Object $workflowConfig -Name 'writeAhead' -Default $false)) { return }
+    $writing = @()
+    foreach ($place in 1..(Get-WorkflowNumber -Name 'draftsAtOnce' -Default 1)) {
+        $draft = Start-Draft -Beside $Beside -BaseSha $BaseSha -Writing $writing -Place $place
+        if ($null -eq $draft) { return }
+        $writing += [int]$draft.Number
+        $draft.Process
+    }
+}
+
+# Starts the draft of one card in a process of its own, or returns $null. A problem here
+# never stops the card that is being built.
+function Start-Draft {
+    param([Parameter(Mandatory)] $Beside, [Parameter(Mandatory)] [string] $BaseSha, [AllowEmptyCollection()] [int[]] $Writing = @(), [int] $Place = 1)
+
     try {
-        $number = Get-DraftCandidate -Beside $Beside
+        $number = Get-DraftCandidate -Beside $Beside -Writing $Writing
         if ($number -eq 0) { return $null }
+        # Every process needs a log of its own: Windows does not let two write to one file.
+        $log = if ($Place -eq 1) { 'draft' } else { "draft-$Place" }
         New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
         $quote = { param($Text) '"' + $Text.TrimEnd('\') + '"' }
         $arguments = @('-NoProfile', '-NonInteractive', '-File', (& $quote $PSCommandPath), '-ProjectRoot', (& $quote $repositoryRoot), '-DraftCard', $number, '-DraftBase', $BaseSha)
         if ($DataFolder) { $arguments += @('-DataFolder', (& $quote $dataRoot)) }
-        $process = Start-Process -FilePath 'pwsh' -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logRoot 'draft.log') -RedirectStandardError (Join-Path $logRoot 'draft-errors.log')
+        $process = Start-Process -FilePath 'pwsh' -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logRoot "$log.log") -RedirectStandardError (Join-Path $logRoot "$log-errors.log")
         [void]$process.Handle
         # The checks and the measurements of the first card go first. The model's own programs inherit this.
         try { $process.PriorityClass = 'BelowNormal' } catch { }
         Write-Host "Card #$number is written in the meantime. Its own checks come later."
-        return $process
+        return [pscustomobject]@{ Number = $number; Process = $process }
     } catch {
         Write-Warning "No draft was started: $(Get-ShortText -Text $_.Exception.Message -MaxChars 500)"
         return $null
@@ -2776,8 +2795,8 @@ function Invoke-QueueWorker {
                 }
                 Set-ProjectStatus -Number ([int]$issue.number) -Status ([string]$githubConfig.workingStatus)
                 Write-Host "Claimed issue #$($issue.number): $($issue.title)"
-                $draft = Start-Draft -Beside $issue -BaseSha $baseSha
-                try { Invoke-Run -Issue $issue } finally { Wait-Draft -Process $draft }
+                $drafts = @(Start-Drafts -Beside $issue -BaseSha $baseSha)
+                try { Invoke-Run -Issue $issue } finally { foreach ($draft in $drafts) { Wait-Draft -Process $draft } }
                 $processed++
             } catch {
                 Write-Warning "Queue check failed: $($_.Exception.Message)"

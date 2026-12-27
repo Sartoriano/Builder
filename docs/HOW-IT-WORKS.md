@@ -89,7 +89,10 @@ the next one in a private copy of its own. Checks, pictures, review and merge st
   it over, puts it on top of the new main branch, and starts with the checks.
 - When both cards changed the same place, the implementer gets the files with the marks of Git.
   When the draft does not fit at all, the card is written again.
-- Builder waits for the draft before it stops. What the draft printed is in `runs/draft.log`.
+- With `workflow.draftsAtOnce` set to 3, up to three cards are written at the same time. None of
+  them shares a code file with another one.
+- Builder waits for the drafts before it stops. What they printed is in `runs/draft.log`,
+  `runs/draft-2.log` and so on.
 
 ## What the reviewer sees
 
