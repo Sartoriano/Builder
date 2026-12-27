@@ -31,6 +31,7 @@ These values are for this computer. To use your own, write only the values that 
 | `workflow.cardsPerLaunch` | Cards per start with `-Once`. |
 | `workflow.cardsPerBundle` | How many cards with finished code may share one run. 1 means: every card has a run of its own. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md#bundles). |
 | `workflow.writeAhead` | `true`: while one card is tested, a second process writes the next card. Off at first. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md#writing-ahead). |
+| `workflow.draftsAtOnce` | How many cards are written ahead at the same time. Needs `writeAhead`. Each one uses the limit of the model. |
 | `workflow.testedVersionHours` | For how many hours a passed test of exactly the same files counts, so that the first round of checks is skipped. 0 means: always check. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md#checks-that-are-not-repeated). |
 | `workflow.minutesNeededPerCard` | Another card is taken only when this much time is left. |
 | `workflow.minutesToFinish` | When all checks pass near the end of `batchMinutes`, the run gets this much time for the pictures and the review. Once for each start. |

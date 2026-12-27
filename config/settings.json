@@ -20,6 +20,7 @@
     "cardsPerLaunch": 3,
     "cardsPerBundle": 1,
     "writeAhead": false,
+    "draftsAtOnce": 1,
     "testedVersionHours": 0,
     "minutesNeededPerCard": 45,
     "implementerTimeoutSeconds": 1500,

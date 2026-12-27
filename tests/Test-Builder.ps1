@@ -190,6 +190,15 @@ try {
         Assert (@(Get-Calls $scene | Where-Object role -eq 'implementer').Count -eq 1) 'The card was written twice.'
         Assert (@(Get-ChildItem "$($scene.Builder)\worktrees\*\*" -Directory).Count -eq 0) 'A private copy was left behind.'
     }
+    Test 'several cards are written at the same time, but none that share a file' {
+        $cards = @((New-Card 1 -Body (& $quickCard)), (New-Card 2 -Body $other), (New-Card 3 -Body $other), (New-Card 4 -Body $other.Replace('other.txt', 'third.txt')))
+        $scene = New-Scene -Cards $cards -Workflow @{ writeAhead = $true; draftsAtOnce = 3; cardsPerLaunch = 1 } -Implementer @(@{ files = @{ 'other.txt' = "two`n" } }, @{ files = @{ 'third.txt' = "three`n" } })
+        $log = Start-Builder $scene
+        Assert ($log -match 'Card #2 is written in the meantime' -and $log -match 'Card #4 is written in the meantime') "Two drafts were expected.`n$log"
+        Assert ($log -notmatch 'Card #3 is written in the meantime') "Card 3 shares a file with card 2.`n$log"
+        Assert (@(Get-ChildItem "$($scene.Builder)\runs\*\draft.json").Count -eq 2) 'There are not two drafts.'
+        Assert ((Get-GitHub $scene).cards[0].status -eq 'Done') "Card 1 did not pass.`n$log"
+    }
     Test 'cards that share a code file are not written at the same time' {
         $scene = New-Scene -Cards @((New-Card 1 -Body (& $quickCard)), (New-Card 2 -Body $other.Replace('other.txt', 'value.txt'))) -Workflow @{ writeAhead = $true; cardsPerLaunch = 1 }
         $log = Start-Builder $scene
