@@ -196,6 +196,11 @@ try {
         Assert ($log -notmatch 'is written in the meantime') "A draft was started.`n$log"
         Assert ((Get-GitHub $scene).cards[0].status -eq 'Done') "Card 1 did not pass.`n$log"
     }
+    Test 'a change of one line in a shared file does not stop writing ahead' {
+        $scene = New-Scene -Cards @((New-Card 1 -Body (& $quickCard)), (New-Card 2 -Body $other.Replace('other.txt', 'other.txt, value.txt (one line)'))) -Workflow @{ writeAhead = $true; cardsPerLaunch = 1 } -Implementer @(@{ files = @{ 'other.txt' = "two`n" } })
+        $log = Start-Builder $scene
+        Assert ($log -match 'Card #2 is written in the meantime') "No draft was started.`n$log"
+    }
     Test 'a draft that meets a change goes back to the implementer with the marks' {
         $scene = New-Scene -Cards @((New-Card 1 -Body (& $quickCard)), (New-Card 2 -Body $other)) -Workflow @{ writeAhead = $true; cardsPerLaunch = 1 } -Implementer @(@{ files = @{ 'other.txt' = "two`n"; 'value.txt' = "mine`n" } }, @{ files = @{ 'value.txt' = "both`n" } })
         [void](Start-Builder $scene)
