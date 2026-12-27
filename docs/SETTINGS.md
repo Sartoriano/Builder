@@ -33,6 +33,7 @@ These values are for this computer. To use your own, write only the values that 
 | `workflow.writeAhead` | `true`: while one card is tested, a second process writes the next card. Off at first. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md#writing-ahead). |
 | `workflow.testedVersionHours` | For how many hours a passed test of exactly the same files counts, so that the first round of checks is skipped. 0 means: always check. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md#checks-that-are-not-repeated). |
 | `workflow.minutesNeededPerCard` | Another card is taken only when this much time is left. |
+| `workflow.minutesToFinish` | When all checks pass near the end of `batchMinutes`, the run gets this much time for the pictures and the review. Once for each start. |
 | `workflow.speedCheckMinutes` | Time that must be left to measure the speed again. |
 | `workflow.implementerTimeoutSeconds` | Limit for one writing pass. |
 | `workflow.gateTimeoutSeconds` | Limit for one check. |

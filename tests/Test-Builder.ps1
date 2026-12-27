@@ -305,6 +305,13 @@ try {
         Assert ($last.prompt -match 'Its edits are in the worktree') 'The work of the earlier attempt was thrown away.'
         Assert ((Get-GitHub $scene).cards[0].status -eq 'Done') 'The card is not Done.'
     }
+    Test 'work that passed its checks gets time to finish' {
+        # The checks of the new work end after the minute of this start is over.
+        $slow = @{ 'check.ps1' = "if ((Get-Content -Raw value.txt).Trim() -ne 'new') { exit 0 }`nStart-Sleep -Seconds 62`nexit 0`n" }
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good) -Files $slow -Workflow @{ cardsPerLaunch = 1; batchMinutes = 1; minutesToFinish = 2 }
+        $log = Start-Builder $scene
+        Assert ($log -match 'this run gets time to finish' -and (Get-GitHub $scene).cards[0].status -eq 'Done') "The finished work was thrown away.`n$log"
+    }
     Test 'the priority decides the order' {
         $scene = New-Scene -Cards @((New-Card 1 -Priority 20), (New-Card 2 -Priority 10)) -Implementer @($good) -Workflow @{ cardsPerLaunch = 1 }
         [void](Start-Builder $scene)

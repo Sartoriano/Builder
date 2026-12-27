@@ -2275,6 +2275,18 @@ function Invoke-Draft {
 # One card from start to end
 # ------------------------------------------------------------------------------
 
+# Work that passed every check still needs pictures and a review. A run gets this time once,
+# also when the batch is nearly over. Without it, finished work was thrown away.
+$script:timeToFinishGiven = $false
+function Add-TimeToFinish {
+    if ($script:timeToFinishGiven) { return }
+    $needed = [datetime]::UtcNow.AddMinutes((Get-WorkflowNumber -Name 'minutesToFinish' -Default 20))
+    if ($batchDeadline -ge $needed) { return }
+    $script:timeToFinishGiven = $true
+    $script:batchDeadline = $needed
+    Write-Host 'All checks passed, so this run gets time to finish.'
+}
+
 # Does one card from start to end. Every step writes its files to the folder of the run.
 # Whatever goes wrong, the card gets a new status and a comment; it is never left hanging.
 function Invoke-Run {
@@ -2450,6 +2462,7 @@ function Invoke-Run {
                 continue
             }
 
+            Add-TimeToFinish
             if ($isVisual) { Write-Host 'Taking pictures after the change.' }
             $afterImages = @(if ($isVisual) { Invoke-CaptureStep -WorktreePath $worktree.Path -Destination $iterationDirectory })
             $imageNote = if ($beforeImages.Count -gt 0 -and $afterImages.Count -gt 0) {
