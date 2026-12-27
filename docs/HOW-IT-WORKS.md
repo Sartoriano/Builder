@@ -75,6 +75,21 @@ cards share one round of checks, pictures and review, and one pull request that 
   nothing. In one project one of three bundles passed: it saved 17 minutes, and the two others
   lost 28. Leave bundles off when your cards often need a second round.
 
+## Writing ahead
+
+The model writes on a server, while the checks need your computer. With `workflow.writeAhead` set
+to `true`, Builder does both at once: while it builds and tests one card, a second process writes
+the next one in a private copy of its own. Checks, pictures, review and merge stay one at a time.
+
+- The next card must be ready to start and must have a `## Files` list. It may not share a code
+  file with the card that is being built. Markdown and JSON files do not count, because nearly
+  every card adds a line to them.
+- The draft changes nothing on GitHub, and it is not an attempt. The next run of that card takes
+  it over, puts it on top of the new main branch, and starts with the checks.
+- When both cards changed the same place, the implementer gets the files with the marks of Git.
+  When the draft does not fit at all, the card is written again.
+- Builder waits for the draft before it stops. What the draft printed is in `runs/draft.log`.
+
 ## What the reviewer sees
 
 The card, your rules, the change and the output of the checks. It does not see what the
