@@ -585,7 +585,13 @@ try {
         'working' | Set-Content "$last\a.log"; 'Running the project checks.' | Set-Content "$data\start.log"
         foreach ($file in "$last\a.log", "$data\start.log") { (Get-Item $file).LastWriteTime = (Get-Date).AddHours(-2) }
         $second = & $look
-        Assert ($second -match 'Nothing changed for 45 minutes' -and $second -notmatch 'Card #') "The news is: $second"
+        Assert ($second -match 'Nothing changed for 45 minutes' -and $second -notmatch 'Card #' -and $second -notmatch 'No card was merged') "The news is: $second"
+        # Builder is busy, but the last merge was three hours ago. That is told once.
+        'busy' | Set-Content "$last\a.log"; (Get-Item "$run\final.json").LastWriteTime = (Get-Date).AddHours(-3)
+        $third = & $look
+        Assert ($third -match 'No card was merged for 1\d\d minutes' -and $third -notmatch 'Nothing changed') "The news is: $third"
+        $fourth = & pwsh -NoProfile -File "$root\Wait-ForNews.ps1" -DataFolder $data -LogFile "$data\start.log" -EverySeconds 1 -MaxMinutes 1 2>&1 | Out-String
+        Assert ($fourth -match 'No news') "The news is: $fourth"
     }
     Test 'CheckOnly explains a wrong status name' {
         $scene = New-Scene -Cards @(New-Card 1)

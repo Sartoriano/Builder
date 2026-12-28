@@ -91,6 +91,7 @@ tokens, because no AI model is called. It reports:
 - a card that was merged, is ready, or failed
 - a queue without an approved card, or a used-up plan of the Codex CLI
 - a queue where nothing changed for 45 minutes (`-StillMinutes`)
+- two hours without a merged card, also when Builder is busy (`-NoMergeMinutes`)
 
 Each piece of news is told once. The script reads files on your PC. It does not ask GitHub.
 
