@@ -548,6 +548,13 @@ try {
         Assert (@(Get-Calls $scene)[0].prompt -match '- Skriv på dansk: æøå\.') 'The rule is missing.'
         Assert (@(Get-Calls $scene)[0].prompt -notmatch '\{\{') 'A place in the prompt was not filled in.'
     }
+    Test 'a check that is stopped tells how far it came' {
+        $slow = @{ 'check.ps1' = "'FIRST_PART_FINE'`nif ((Get-Content -Raw value.txt) -match 'new') { [Console]::Out.Flush(); Start-Sleep 60 }`n" }
+        $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good, $good) -Files $slow -Workflow @{ gateTimeoutSeconds = 5; maxIterations = 1; maxRepairs = 1; cardsPerLaunch = 1 }
+        [void](Start-Builder $scene)
+        $repair = @(Get-Calls $scene)[1].prompt
+        Assert ($repair -match 'timed out after 5 seconds' -and $repair -match 'FIRST_PART_FINE') "The implementer does not see how far the check came.`n$repair"
+    }
     Test 'the usage report counts each call once' {
         $data = Join-Path $work 'usage'
         New-Item -ItemType Directory -Force -Path "$data\runs\r1\iteration-01", "$data\sessions\my-app" | Out-Null
