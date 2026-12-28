@@ -51,7 +51,9 @@ for the AI work and the [GitHub CLI](https://cli.github.com) for the board.
 2. It checks that your main branch passes its own checks.
 3. The implementer writes the code. If a check fails, the error text goes straight back.
 4. A separate reviewer compares the change with the acceptance criteria of the card.
-5. If the checks and review pass, Builder opens a pull request. After a failed attempt,
+5. Slow checks can wait until the review is good, so no time is lost on code that still changes.
+   See [slow checks](docs/HOW-IT-WORKS.md#slow-checks-after-the-review).
+6. If the checks and review pass, Builder opens a pull request. After a failed attempt,
    Builder retries only with `-AutoMerge` and attempts left. Otherwise it marks the card Blocked.
 
 [How it works](docs/HOW-IT-WORKS.md) shows every step, with attempts and time limits.

@@ -758,17 +758,29 @@ function Get-WorktreeSnapshot {
 # Checks, pictures and speed
 # ------------------------------------------------------------------------------
 
-# Runs all your checks (gates) and records the results. It does not stop at the first
+# The checks (gates) of your project that belong to this stage.
+function Get-StageGates {
+    param([ValidateSet('All', 'Early', 'Late')] [string] $Stage = 'All')
+    foreach ($gate in @((Get-OptionalProperty -Object $config -Name 'gates' -Default @()))) {
+        $late = [bool](Get-OptionalProperty -Object $gate -Name 'afterReview' -Default $false)
+        if ($Stage -eq 'All' -or $late -eq ($Stage -eq 'Late')) { $gate }
+    }
+}
+
+# Runs your checks (gates) and records the results. It does not stop at the first
 # failure, because the implementer can then repair all errors at once.
 function Invoke-Gates {
     param(
         [Parameter(Mandatory)] [string] $WorktreePath,
-        [Parameter(Mandatory)] [string] $IterationDirectory
+        [Parameter(Mandatory)] [string] $IterationDirectory,
+        # Early: the checks before the review. Late: the ones with "afterReview", which are too slow to run on code that may still change.
+        [ValidateSet('All', 'Early', 'Late')] [string] $Stage = 'All',
+        [string] $FileName = 'validation.json'
     )
 
     $results = [System.Collections.Generic.List[object]]::new()
     $allPassed = $true
-    foreach ($gate in @((Get-OptionalProperty -Object $config -Name 'gates' -Default @()))) {
+    foreach ($gate in @(Get-StageGates -Stage $Stage)) {
         $name = [string](Get-OptionalProperty -Object $gate -Name 'name')
         $command = [string](Get-OptionalProperty -Object $gate -Name 'command')
         $arguments = @((Get-OptionalProperty -Object $gate -Name 'arguments' -Default @()) | ForEach-Object { [string]$_ })
@@ -797,7 +809,7 @@ function Invoke-Gates {
         })
     }
     $summary = [ordered]@{ allPassed = $allPassed; gates = $results }
-    Write-JsonFile -Path (Join-Path $IterationDirectory 'validation.json') -Value $summary
+    Write-JsonFile -Path (Join-Path $IterationDirectory $FileName) -Value $summary
     return $summary
 }
 
@@ -1309,7 +1321,15 @@ function Get-NextStep {
         }
         $reviewPath = Join-Path $iterationDirectory 'review.json'
         if (-not (Test-Path -LiteralPath $reviewPath -PathType Leaf)) { return [pscustomobject]@{ ReadyForReview = $true; Feedback = '' } }
-        return [pscustomobject]@{ ReadyForReview = $false; Feedback = New-ReviewFeedback -Review (Read-JsonFile -Path $reviewPath) }
+        $latePath = Join-Path $iterationDirectory 'validation-after-review.json'
+        if (Test-Path -LiteralPath $latePath -PathType Leaf) {
+            $late = Read-JsonFile -Path $latePath
+            if (-not $late.allPassed) { return [pscustomobject]@{ ReadyForReview = $false; Feedback = New-GateFeedback -Validation $late } }
+        }
+        $review = Read-JsonFile -Path $reviewPath
+        # Approved, but cut off before the slow checks were over.
+        if ((Test-ReviewDecision -Review $review -Validation $validation).Approved) { return [pscustomobject]@{ ReadyForReview = $true; Feedback = '' } }
+        return [pscustomobject]@{ ReadyForReview = $false; Feedback = New-ReviewFeedback -Review $review }
     }
     # The implementer was cut off. Give it the same feedback again.
     $feedback = ''
@@ -1325,7 +1345,7 @@ function Get-NextStep {
 # Tells the implementer what the reviewer wants changed.
 function New-ReviewFeedback {
     param([Parameter(Mandatory)] $Review)
-    return "The project checks PASS. A reviewer asked for the changes below. Your earlier edits are still in the worktree. Fix every blocker, high and medium finding and keep everything else as it is.`n" + ($Review | ConvertTo-Json -Depth 20)
+    return "The checks so far PASS. A reviewer asked for the changes below. Your earlier edits are still in the worktree. Fix every blocker, high and medium finding and keep everything else as it is.`n" + ($Review | ConvertTo-Json -Depth 20)
 }
 
 # Puts the edits of an earlier run on top of the current base. Returns false and
@@ -2297,16 +2317,27 @@ function Invoke-Draft {
 # One card from start to end
 # ------------------------------------------------------------------------------
 
-# Work that passed every check still needs pictures and a review. A run gets this time once,
-# also when the batch is nearly over. Without it, finished work was thrown away.
-$script:timeToFinishGiven = $false
+# Work that passed its checks still needs pictures and a review, and after that perhaps the slow checks.
+# A run gets time for each of these once, also when the batch is nearly over. Without it, finished work was thrown away.
+$script:timeToFinishGiven = @{}
 function Add-TimeToFinish {
-    if ($script:timeToFinishGiven) { return }
+    param([string] $For = 'review')
+    if ($script:timeToFinishGiven[$For]) { return }
     $needed = [datetime]::UtcNow.AddMinutes((Get-WorkflowNumber -Name 'minutesToFinish' -Default 20))
     if ($batchDeadline -ge $needed) { return }
-    $script:timeToFinishGiven = $true
+    $script:timeToFinishGiven[$For] = $true
     $script:batchDeadline = $needed
-    Write-Host 'All checks passed, so this run gets time to finish.'
+    Write-Host $(if ($For -eq 'review') { 'All checks passed, so this run gets time to finish.' } else { 'The review is good, so this run gets time for the slow checks.' })
+}
+
+# The present state of all files, also new ones, as a tree in Git. Nothing in the folder changes.
+function Get-WorkTreeId {
+    param([Parameter(Mandatory)] [string] $WorktreePath)
+    [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('add', '--all'))
+    $tree = (Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('write-tree')).StdOut.Trim()
+    [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('reset', '--quiet'))
+    [void](Invoke-Git -WorkingDirectory $WorktreePath -Arguments @('add', '--intent-to-add', '--all'))
+    return $tree
 }
 
 # Does one card from start to end. Every step writes its files to the folder of the run.
@@ -2414,7 +2445,11 @@ function Invoke-Run {
             }
         }
         # A round (iteration) ends with a review. Inside a round, errors of the checks go straight
-        # back to the implementer, which costs no review.
+        # back to the implementer, which costs no review. Checks with "afterReview" are slow. They run
+        # once the review is good, so that no time goes to code that the reviewer still wants changed.
+        $lateNames = @(Get-StageGates -Stage Late | ForEach-Object { [string]$_.name })
+        # The version that the reviewer approved before a slow check failed.
+        $approvedTree = ''
         for ($iteration = 1; $iteration -le $maxIterations; $iteration++) {
             $script:CompletedIterations = $iteration
             $iterationDirectory = Join-Path $runDirectory ("iteration-{0:D2}" -f $iteration)
@@ -2449,7 +2484,7 @@ function Invoke-Run {
                 # Intent-to-add makes new files visible to the diff and whitespace checks.
                 [void](Invoke-Git -WorkingDirectory $worktree.Path -Arguments @('add', '--intent-to-add', '--all'))
                 Write-Host 'Running the project checks.'
-                $validation = Invoke-Gates -WorktreePath $worktree.Path -IterationDirectory $passDirectory
+                $validation = Invoke-Gates -WorktreePath $worktree.Path -IterationDirectory $passDirectory -Stage Early
                 Reset-LineEndingNoise -WorktreePath $worktree.Path -BaseSha $baseSha
                 [void](Invoke-Git -WorkingDirectory $worktree.Path -Arguments @('add', '--intent-to-add', '--all'))
                 $diffSnapshot = Get-WorktreeSnapshot -WorktreePath $worktree.Path -BaseSha $baseSha
@@ -2501,6 +2536,14 @@ function Invoke-Run {
                 $imageNote += "`nRender cost per view after the change: " + (Get-Content -Raw -LiteralPath $statsPath)
                 $imageNote += "`n" + (Invoke-SpeedCheck -WorktreePath $worktree.Path -BaseSha $baseSha -BaselineDirectory $baselineDirectory -IterationDirectory $iterationDirectory -CardText ([string]$manifestContext.Data.issue.body))
             }
+            $gateNote = $validation | ConvertTo-Json -Depth 40
+            if ($lateNames.Count -gt 0) {
+                $gateNote += "`nThese checks are slow and run after your approval: $($lateNames -join ', '). Nothing is merged before they pass. Do not mark a criterion as unmet because their result is missing."
+            }
+            if ($approvedTree) {
+                $sinceThen = (Invoke-Git -WorkingDirectory $worktree.Path -Arguments @('diff', '--no-ext-diff', $approvedTree, (Get-WorkTreeId -WorktreePath $worktree.Path))).StdOut
+                $gateNote += "`n`nAn earlier version of this work was approved. Then a slow check failed, and it was repaired. Judge only this repair, and whether it weakens a check or breaks a criterion:`n" + (Get-ShortText -Text $sinceThen -MaxChars 40000)
+            }
             $taskBody = [string]$manifestContext.Data.issue.body
             if ($bundle.Count -gt 0) {
                 $taskBody = "This change contains $($bundle.Count + 1) cards that were built together. Check the acceptance criteria of every card.`n`n# Card #${number}: $($manifestContext.Data.issue.title)`n`n$taskBody"
@@ -2513,7 +2556,7 @@ function Invoke-Run {
                 TASK_TITLE = (@([string]$manifestContext.Data.issue.title) + @($bundle | ForEach-Object { $_.title })) -join ' + '
                 TASK_BODY = $taskBody
                 SKILLS = $manifestContext.Context
-                GATES = ($validation | ConvertTo-Json -Depth 40)
+                GATES = $gateNote
                 IMAGES = $imageNote
                 DIFF = (($diffSnapshot.status + "`n`n" + $diffSnapshot.diff + "`n" + $diffSnapshot.untracked))
             }
@@ -2551,15 +2594,28 @@ function Invoke-Run {
             $decision = Test-ReviewDecision -Review $review -Validation $validation
             Write-JsonFile -Path (Join-Path $iterationDirectory 'decision.json') -Value $decision
             $finalReview = $review
-            if ($decision.Approved) { break }
+            $lateFailed = $false
+            if ($decision.Approved) {
+                if ($lateNames.Count -eq 0) { break }
+                Add-TimeToFinish -For 'slow checks'
+                Write-Host 'The review is good. Running the slow checks.'
+                $approvedTree = Get-WorkTreeId -WorktreePath $worktree.Path
+                $late = Invoke-Gates -WorktreePath $worktree.Path -IterationDirectory $iterationDirectory -Stage Late -FileName 'validation-after-review.json'
+                Reset-LineEndingNoise -WorktreePath $worktree.Path -BaseSha $baseSha
+                [void](Invoke-Git -WorkingDirectory $worktree.Path -Arguments @('add', '--intent-to-add', '--all'))
+                $finalValidation = [ordered]@{ allPassed = [bool]($validation.allPassed -and $late.allPassed); gates = @($validation.gates) + @($late.gates) }
+                if ($finalValidation.allPassed) { break }
+                $lateFailed = $true
+            }
             if ($bundle.Count -gt 0) {
                 # Keep this review apart: its findings may be about another card.
                 Move-Item -LiteralPath (Join-Path $iterationDirectory 'review.json') -Destination (Join-Path $iterationDirectory 'bundle-review.json')
                 Split-Bundle -FirstIssue $manifestContext.Data.issue -Cards $bundle -WorktreePath $worktree.Path -BaseSha $baseSha -RunDirectory $runDirectory
                 $bundle = @(); $skipImplementer = $true; $codeFromCard = $true; $maxIterations++
+                $approvedTree = ''
                 continue
             }
-            $nextFeedback = New-ReviewFeedback -Review $review
+            $nextFeedback = if ($lateFailed) { New-GateFeedback -Validation $late } else { New-ReviewFeedback -Review $review }
         }
 
         # The rounds are over: make a pull request, or give the card back.

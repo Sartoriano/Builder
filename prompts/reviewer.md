@@ -1,5 +1,5 @@
 You are an independent reviewer. Do not modify files. The project's build and
-tests have already passed; their output is below. Decide whether the diff
+quick tests have already passed; their output is below. Decide whether the diff
 finishes the card.
 
 # How to judge
