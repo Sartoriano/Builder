@@ -216,7 +216,10 @@ function Invoke-ProcessCapture {
 
         if (-not $completed) {
             try { $process.Kill($true) } catch { }
-            throw "Process timed out after $TimeoutSeconds seconds: $FilePath"
+            # What it printed until then tells how far it came.
+            $stopped = [System.TimeoutException]::new("Process timed out after $TimeoutSeconds seconds: $FilePath")
+            try { if ($stdoutTask.Wait(5000)) { $stopped.Data['StdOut'] = $stdoutTask.Result } } catch { }
+            throw $stopped
         }
 
         return [pscustomobject]@{
@@ -773,7 +776,7 @@ function Invoke-Gates {
         try {
             $result = Invoke-ProcessCapture -FilePath $command -Arguments $arguments -WorkingDirectory $WorktreePath -TimeoutSeconds (Get-WorkflowNumber -Name 'gateTimeoutSeconds' -Default 900)
         } catch {
-            $result = [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = $_.Exception.Message }
+            $result = [pscustomobject]@{ ExitCode = -1; StdOut = [string]$_.Exception.Data['StdOut']; StdErr = $_.Exception.Message }
         }
         $stdoutPath = Join-Path $IterationDirectory "$name.stdout.log"
         $stderrPath = Join-Path $IterationDirectory "$name.stderr.log"
