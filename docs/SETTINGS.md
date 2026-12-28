@@ -24,7 +24,7 @@ These values are for this computer. To use your own, write only the values that 
 | `model.reviewer` | Optional. A Claude model that reviews instead, such as `claude-haiku-5-5`. Empty: the model that writes also reviews, in a separate call. |
 | `model.reviewerEffort` | How long the Claude reviewer thinks. |
 | `workflow.maxIterations` | Rounds of writing and reviewing in one attempt. |
-| `workflow.maxRepairs` | How often errors of the checks go back in one round. |
+| `workflow.maxRepairs` | How often errors of the checks before the review go back in one round. |
 | `workflow.maxAttempts` | Maximum attempts per card text. Builder retries failed attempts automatically with `-AutoMerge`. |
 | `workflow.batchMinutes` | After this many minutes no new step starts. The next start continues the work. |
 | `workflow.freeContinuations` | How often running out of time does not count as an attempt. |
@@ -34,7 +34,7 @@ These values are for this computer. To use your own, write only the values that 
 | `workflow.draftsAtOnce` | How many cards are written ahead at the same time. Needs `writeAhead`. Each one uses the limit of the model. |
 | `workflow.testedVersionHours` | For how many hours a passed test of exactly the same files counts, so that the first round of checks is skipped. 0 means: always check. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md#checks-that-are-not-repeated). |
 | `workflow.minutesNeededPerCard` | Another card is taken only when this much time is left. |
-| `workflow.minutesToFinish` | When all checks pass near the end of `batchMinutes`, the run gets this much time for the pictures and the review. Once for each start. |
+| `workflow.minutesToFinish` | When all checks pass near the end of `batchMinutes`, the run gets this much time for the pictures and the review, and once more for the slow checks after the review. Once each for each start. |
 | `workflow.speedCheckMinutes` | Time that must be left to measure the speed again. |
 | `workflow.implementerTimeoutSeconds` | Limit for one writing pass. |
 | `workflow.gateTimeoutSeconds` | Limit for one check. |
@@ -71,7 +71,7 @@ code that the other model wrote. It needs the
 | `taskPolicy.requireAcceptanceChecklist` | Skip cards without open acceptance criteria. |
 | `context.files` | Files that the implementer and the reviewer always get, such as your coding rules. |
 | `context.maxFileBytes`, `maxDiffBytes` | Limits for what is sent to the model. |
-| `gates` | Your checks, in order. Exit code 0 means passed. All of them run every time. |
+| `gates` | Your checks, in order. Exit code 0 means passed. All of them run every time. Give a slow check `"afterReview": true`: it then runs once the reviewer has approved the work, and before anything is merged. If it fails, the reviewer sees the repair again. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md#slow-checks-after-the-review). |
 | `protectedPaths` | Files that the implementer may not change. |
 | `implementerRules` | Extra lines for the implementer, such as `"Never edit generated files."` |
 | `lineEndingNoise` | Files that your tools rewrite with other line endings only, such as `"*.import"`. Builder puts them back. |

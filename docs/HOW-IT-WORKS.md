@@ -6,13 +6,15 @@ flowchart TD
     claim --> base{"Does the main branch<br/>pass its own checks?<br/>(two tries; skipped when this<br/>version passed in the last 24 hours)"}
     base -- no --> pause["Card back to Approved.<br/>Wait until the branch changes,<br/>at most 20 minutes"]
     base -- yes --> code["The implementer writes the code<br/>in the Codex sandbox"]
-    code --> gate{"Do your checks pass?"}
+    code --> gate{"Do the checks before<br/>the review pass?"}
     gate -- "no: all errors go back" --> code
     gate -- yes --> review{"Does a separate<br/>reviewer approve?<br/>Read-only"}
     gate -- "no repairs left" --> rounds{"Rounds left?"}
     review -- "changes wanted" --> rounds
     rounds -- yes --> code
-    review -- yes --> pr["Pull request"]
+    review -- yes --> late{"Do the slow checks pass?<br/>Only checks with afterReview"}
+    late -- "no: errors go back" --> rounds
+    late -- yes --> pr["Pull request"]
     pr -- "with -AutoMerge" --> done["Merged. Card is Done"]
     pr -- "without" --> person["You review and merge,<br/>then mark the card Done"]
     rounds -- no --> attempts{"AutoMerge enabled<br/>and attempts left?"}
@@ -28,7 +30,8 @@ flowchart TD
 ## Attempts
 
 - An attempt has up to `maxIterations` rounds. In each round, errors of the checks go back up
-  to `maxRepairs` times. That costs no review.
+  to `maxRepairs` times. That costs no review. A slow check that fails after the review uses up
+  the round.
 - After a failed attempt, Builder puts the card back in Approved only when `-AutoMerge`
   is enabled and there are attempts left. Otherwise the card is Blocked.
 - The next attempt continues from the code of the last one and gets the reviewer's findings.
@@ -43,6 +46,28 @@ flowchart TD
 
 A card may bring its own [finished code](CARDS.md#the-fast-lane-finished-code). Then Builder
 skips the implementer and starts with the checks.
+
+## Slow checks after the review
+
+Without other settings, all checks run before the review. When they take long, that time is lost
+each time the reviewer wants a change. Mark a slow check with `"afterReview": true` in the
+`gates` of your `config.json`:
+
+```json
+"gates": [
+  { "name": "quick", "command": "YOUR_QUICK_COMMAND", "arguments": [] },
+  { "name": "tests", "command": "YOUR_TEST_COMMAND", "arguments": [], "afterReview": true }
+]
+```
+
+1. The checks without the mark run first. Keep at least one that builds the project, so that
+   nobody reviews code that does not build.
+2. Then come the pictures and the review. The reviewer is told which checks still have to run.
+3. When the reviewer approves, the slow checks run. Only when they pass is there a pull request.
+4. When a slow check fails, the errors go back to the implementer. The quick checks run again, the
+   reviewer judges the repair, and then the slow checks run again.
+
+Nothing is merged without all checks. The first round on the main branch also runs all of them.
 
 ## Checks that are not repeated
 
@@ -67,7 +92,7 @@ cards share one round of checks, pictures and review, and one pull request that 
   next cards in the queue join when their code fits on top of the first one. A card may join
   when its prerequisites are done or in the same bundle.
 - The speed limit of the first card counts for the whole bundle.
-- When a check fails or the reviewer finds something, the bundle is split. The first card goes
+- When a check fails, before or after the review, or the reviewer finds something, the bundle is split. The first card goes
   on alone in the same run. The others go back to their place, and each of them runs alone
   next time. So one bad card never takes the others down.
 - The price: one pull request holds more than one change, so undoing only one takes more work.
@@ -96,7 +121,8 @@ the next one in a private copy of its own. Checks, pictures, review and merge st
 
 ## What the reviewer sees
 
-The card, your rules, the change and the output of the checks. It does not see what the
+The card, your rules, the change and the output of the checks that have run. After a repair for a
+slow check it also sees what changed since its approval. It does not see what the
 implementer said. A finding marked blocker, high or medium sends the card back. A low one
 does not.
 
@@ -135,3 +161,4 @@ not have, or branches it did not make. It does not start while you have uncommit
 
 Each run has a folder in `runs`. The most useful files are `error.log`, and in each
 `iteration-*` folder the output of the checks, `implementer-prompt.md` and `review.json`.
+The result of the slow checks is in `validation-after-review.json`.

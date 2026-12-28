@@ -165,6 +165,37 @@ try {
         Assert (@(Get-Calls $scene)[0].prompt -match 'Rules of the shop') 'The implementer did not get the rules of the project.'
         Assert ($log -notmatch 'VALUE_IS_BAD') 'The log is wrong.'
     }
+    # A project with a slow check. It writes down which value it saw, and refuses "slow".
+    $slowGates = @{ gates = @(
+            @{ name = 'check'; command = 'pwsh'; arguments = @('-NoProfile', '-File', 'check.ps1') }
+            @{ name = 'long'; command = 'pwsh'; arguments = @('-NoProfile', '-File', 'long.ps1'); afterReview = $true }) }
+    $slowFiles = @{ 'long.ps1' = "`$v = (Get-Content -Raw value.txt).Trim()`nAdd-Content `"`$env:BUILDER_TEST_STATE/long.txt`" `$v`nif (`$v -match 'slow') { 'TOO_SLOW'; exit 1 }`n" }
+    Test 'the slow check waits for the review' {
+        $scene = New-Scene -Cards @(New-Card 1) -Config $slowGates -Files $slowFiles -Implementer @(@{ files = @{ 'value.txt' = "first`n" } }, $good) -Reviewer @(@{ severity = 'high'; title = 'Wrong value' })
+        $log = Start-Builder $scene
+        $github = Get-GitHub $scene
+        Assert ($github.cards[0].status -eq 'Done' -and (Get-Value $scene) -eq 'new') "The card is '$($github.cards[0].status)'.`n$log"
+        $tested = (Get-Content "$($scene.Path)\long.txt") -join ','
+        Assert ($tested -eq 'old,new') "The slow check ran on: $tested"
+        $reviews = @(Get-Calls $scene | Where-Object role -eq 'reviewer')
+        Assert ($reviews.Count -eq 2 -and $reviews[0].prompt -match 'run after your approval: long') 'The reviewer does not know about the slow check.'
+    }
+    Test 'a repair after the slow check is reviewed again' {
+        $scene = New-Scene -Cards @(New-Card 1) -Config $slowGates -Files $slowFiles -Implementer @(@{ files = @{ 'value.txt' = "slow`n" } }, $good)
+        $log = Start-Builder $scene
+        $github = Get-GitHub $scene
+        Assert ($github.cards[0].status -eq 'Done' -and (Get-Value $scene) -eq 'new') "The card is '$($github.cards[0].status)'.`n$log"
+        $calls = @(Get-Calls $scene)
+        Assert (($calls.role -join ',') -eq 'implementer,reviewer,implementer,reviewer') "The calls were: $($calls.role -join ',')"
+        Assert ($calls[2].prompt -match 'TOO_SLOW') 'The implementer did not get the output of the slow check.'
+        Assert ($calls[3].prompt -match '(?s)Judge only this repair.*-slow\s+\+new') 'The reviewer did not get the repair.'
+    }
+    Test 'nothing is merged when the slow check keeps failing' {
+        $scene = New-Scene -Cards @(New-Card 1) -Config $slowGates -Files $slowFiles -Workflow @{ maxIterations = 2; maxAttempts = 1 } -Implementer @(@{ files = @{ 'value.txt' = "slow`n" } }, @{ files = @{ 'value.txt' = "slower`n" } })
+        $log = Start-Builder $scene
+        $github = Get-GitHub $scene
+        Assert ($github.cards[0].status -eq 'Blocked' -and (Get-Value $scene) -eq 'old' -and @($github.pulls).Count -eq 0) "The card is '$($github.cards[0].status)'.`n$log"
+    }
     Test 'without AutoMerge the pull request waits for a person' {
         $scene = New-Scene -Cards @(New-Card 1) -Implementer @($good)
         [void](Start-Builder $scene -Options '-Once')
